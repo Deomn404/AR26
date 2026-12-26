@@ -57,6 +57,7 @@ class LeaderDecision(BaseModel):
     needs_human: bool = False
     human_question: str = ""
     human_options: list = Field(default_factory=list)
+    experiments: list = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _require_human_question(self):
@@ -66,8 +67,15 @@ class LeaderDecision(BaseModel):
 
     @model_validator(mode="after")
     def _require_task_for_experiment(self):
-        if self.action == "experiment" and not self.task.strip():
-            raise ValueError("action=experiment 时必须给出非空 task")
+        if self.action != "experiment":
+            return self
+        if self.experiments:
+            for item in self.experiments:
+                if not isinstance(item, dict) or not str(item.get("task") or "").strip():
+                    raise ValueError("experiments 每项必须是含非空 task 的对象")
+            return self
+        if not self.task.strip():
+            raise ValueError("action=experiment 时必须给出非空 task 或 experiments")
         return self
 
 
@@ -1044,6 +1052,7 @@ class AgentDispatcher:
             ("IDEA Spec (workspace file)", "idea_spec"),
             ("Route Pivot Guidance", "route_hint"),
             ("Open Questions Awaiting Human", "open_human_questions"),
+            ("Training Queue", "training_queue"),
         ):
             if context.get(key):
                 parts.append(f"## {label}\n{context[key]}\n")

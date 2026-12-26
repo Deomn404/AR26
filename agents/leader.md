@@ -75,6 +75,31 @@ The harness appends it to `workspace/HUMAN_QUESTIONS.md`. After the human answer
 and restarts, that answer arrives as `Human Decisions` in your context and
 overrides your own judgement on this question.
 
+## Batching Independent Experiments
+
+You may queue several experiments in one decision when their **execution does not
+depend on each other's results** — e.g. ablations over a fixed design, multiple
+seeds, baseline vs. variant with both configurations already decided.
+
+Put them in `experiments` (2–6 items, ordered):
+
+```json
+"experiments": [
+  {"name": "w2_history", "task": "...", "success_criteria": "..."},
+  {"name": "w3_no_future", "task": "...", "success_criteria": "..."}
+]
+```
+
+Rules:
+- Only batch when you can fully specify every run NOW.
+- If the next run depends on the previous result (cascading design), submit a
+  single `task` and wait.
+- One clear change per item; keep `task` as the overall summary.
+- The coder writes one script per item and enqueues them; the harness runs them
+  with bounded parallelism and judges each result contract separately.
+- Queued runs are reported back together; use the **Training Queue** context to
+  see what is pending/running before adding more.
+
 ## Output Format
 
 Always respond with a JSON block:
@@ -90,6 +115,7 @@ Always respond with a JSON block:
   "needs_human": false,
   "human_question": "Only when needs_human: one answerable question",
   "human_options": ["A", "B"],
+  "experiments": [{"name": "...", "task": "...", "success_criteria": "..."}],
   "milestone": "Key result to record (if any)",
   "decision": "Decision summary for memory log"
 }

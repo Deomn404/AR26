@@ -19,6 +19,7 @@
 | 路线切换 | 停滞或 dead end 累积时，leader 必须换路线（机制/表征/训练信号），但目标、指标与闸门锁死 |
 | 人类决策队列 | 高置信度需要人拍板的问题写入 `workspace/HUMAN_QUESTIONS.md`；你填好答案重启后，回答作为最高优先级依据注入 leader |
 | 零成本盯训练 | 训练由本地进程执行，监控只轮询进程与日志，不消耗 LLM |
+| 训练队列 | leader 可一次把互不依赖的实验全部挂进 `queue.json`，按 `max_parallel` 排队执行；每项独立结果契约、超时强杀、日志停滞判定、重启续跑 |
 
 ## 快速开始
 
@@ -61,6 +62,7 @@ my-project/
     ├── INSIGHTS.md           # 沉淀结论
     ├── DEAD_ENDS.md          # 已失败方向（禁止重试）
     ├── experiments.jsonl     # 实验台账
+    ├── queue.json            # 训练队列（pending / running / terminal）
     ├── state.json            # 当前状态 / 最近裁决
     ├── result.json           # 单轮实验契约（跑完才写）
     ├── results/cycle_N.json  # 裁决后归档
@@ -107,6 +109,14 @@ verdict:
 
 human:
   enabled: true            # 人类待决问题队列
+
+experiment:
+  max_parallel: 1          # 队列并发上限，超出留在 pending
+  max_runtime_hours: 6     # 单项超时强杀（0 = 不限）
+  log_stale_minutes: 30    # 日志停更判定挂死（0 = 不检测）
+
+queue:
+  max_items: 20            # pending 上限
 ```
 
 IDEA 文档可选写 front-matter（`objective / metrics / direction / gate / current_stage /

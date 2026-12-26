@@ -28,8 +28,9 @@ class ToolRegistry:
     Fewer tools = fewer tokens in each API call = lower cost.
     """
 
-    def __init__(self, backend: ExecutionBackend):
+    def __init__(self, backend: ExecutionBackend, queue=None):
         self.backend = backend
+        self.queue = queue
         self._protected_files = {"state.json", "MEMORY_LOG.md", "PROJECT_BRIEF.md", ".lock"}
 
     def get_tools_for(self, agent_type: str) -> list[dict]:
@@ -46,6 +47,7 @@ class ToolRegistry:
             "code": [
                 self._tool_run_shell,
                 self._tool_launch_experiment,
+                self._tool_enqueue_experiment,
                 self._tool_write_file,
                 self._tool_read_file,
                 self._tool_list_files,
@@ -66,6 +68,7 @@ class ToolRegistry:
         handlers = {
             "run_shell": self._exec_run_shell,
             "launch_experiment": self._exec_launch_experiment,
+            "enqueue_experiment": self._exec_enqueue_experiment,
             "write_file": self._exec_write_file,
             "read_file": self._exec_read_file,
             "list_files": self._exec_list_files,
@@ -101,6 +104,35 @@ class ToolRegistry:
                     "timeout": {"type": "integer", "description": "Timeout in seconds (default: 120)", "default": 120},
                 },
                 "required": ["command"],
+            },
+        }
+
+    @property
+    def _tool_enqueue_experiment(self) -> dict:
+        return {
+            "name": "enqueue_experiment",
+            "description": (
+                "Put a training run into the persistent training queue instead of launching "
+                "it now. Use this when the leader gives you several independent experiments "
+                "that do not depend on each other's results: prepare all scripts, then enqueue "
+                "them in order. The harness runs them with bounded parallelism and evaluates "
+                "each result contract separately."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Short label for this run"},
+                    "command": {"type": "string", "description": "Training command to run"},
+                    "log_file": {"type": "string", "description": "Path for stdout/stderr log"},
+                    "result_file": {
+                        "type": "string",
+                        "description": "Where this run writes its result.json contract (must be unique per run)",
+                    },
+                    "hypothesis": {"type": "string", "description": "What this run tests"},
+                    "success_criteria": {"type": "string", "description": "How to judge success"},
+                    "gpu": {"type": "string", "description": "CUDA_VISIBLE_DEVICES value"},
+                },
+                "required": ["command", "log_file", "result_file"],
             },
         }
 
@@ -363,6 +395,37 @@ class ToolRegistry:
             env=env,
         )
         return json.dumps(result)
+
+    def _exec_enqueue_experiment(
+        self,
+        command: str,
+        log_file: str,
+        result_file: str,
+        name: str = "",
+        hypothesis: str = "",
+        success_criteria: str = "",
+        gpu: str = None,
+    ) -> str:
+        """Append a run to the persistent training queue (no process started yet)."""
+        if self.queue is None:
+            return json.dumps({"error": "training queue is disabled in this project"})
+        item = self.queue.add(
+            name=name,
+            command=command,
+            log_file=self._normalize_path(log_file),
+            result_file=self._normalize_path(result_file),
+            hypothesis=hypothesis,
+            success_criteria=success_criteria,
+            gpu=gpu,
+        )
+        if item is None:
+            return json.dumps(
+                {"status": "ignored", "reason": "duplicate command or queue is full"}
+            )
+        return json.dumps(
+            {"status": "queued", "id": item["id"], "name": item["name"]},
+            ensure_ascii=False,
+        )
 
     def _exec_write_file(self, path: str, content: str) -> str:
         """Write file with protection check."""

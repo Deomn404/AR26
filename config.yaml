@@ -195,8 +195,13 @@ monitor:
 
 experiment:
   mandatory_dry_run: true         # Always dry-run before real training
-  max_parallel: 1                 # Max concurrent experiments
+  max_parallel: 1                 # 训练队列并发上限；超出留在 pending
+  max_runtime_hours: 0            # 单项训练超时（0 = 不限），超时由看门狗强杀
+  log_stale_minutes: 0            # 日志停更多少分钟判定挂死（0 = 不检测）
   log_tail_lines: 50              # Lines to capture from training log
+
+queue:
+  max_items: 20                   # pending 队列上限，防止一次性挂爆
 
 obsidian:
   enabled: false                  # Enable progress exports

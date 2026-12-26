@@ -23,6 +23,7 @@ from .tools import ToolRegistry
 from .ledger import ExperimentLedger, detect_stagnation, check_phase_gate, first_metric
 from .journal import ResearchJournal
 from .human import HumanQueue
+from .queue import TrainingQueue
 from . import alignment, brief, judge, safety, verdict
 
 logger = logging.getLogger("autoresearcher")
@@ -115,7 +116,12 @@ class ResearchLoop:
             profiles=agent_config.get("profiles", {}) or {},
             tool_protocol=agent_config.get("tool_protocol", "auto"),
         )
-        self.tools = ToolRegistry(self.execution_backend)
+        # 训练队列：leader 可以一次把独立实验全部挂进来，由 harness 按并发上限推进。
+        self.queue = TrainingQueue(
+            self.workspace,
+            max_items=int((config.get("queue", {}) or {}).get("max_items", 20)),
+        )
+        self.tools = ToolRegistry(self.execution_backend, queue=self.queue)
         self.obsidian = ObsidianExporter(
             config=config,
             project_dir=self.project_dir,
@@ -128,6 +134,8 @@ class ResearchLoop:
         self._ledger_cfg = dict(config.get("ledger", {}) or {})
         self._stagnation_cfg = config.get("stagnation", {}) or {}
         self._journal_cfg = config.get("journal", {}) or {}
+        self._experiment_cfg = config.get("experiment", {}) or {}
+        self._queue_cfg = config.get("queue", {}) or {}
         self._safety_cfg = config.get("safety", {}) or {}
         self._human_cfg = config.get("human", {}) or {}
         self._gates_cfg = dict(config.get("gates", {}) or {})
@@ -178,6 +186,7 @@ class ResearchLoop:
         self._ensure_plan()
         self._write_idea_spec()
         self._report_human_state()
+        self._resume_queue()
 
         while self._running:
             if self.max_cycles > 0 and self.cycle_count >= self.max_cycles:
@@ -675,19 +684,232 @@ class ResearchLoop:
         return key, float(threshold), self._gate_direction(key), ""
 
     def _execute(self, plan: dict) -> dict:
-        """EXECUTE phase: implement and run the planned experiment."""
+        """EXECUTE phase: implement and run the planned experiment(s).
+
+        如果 leader 一次给出多个互不依赖的实验（experiments 列表），coder 会为每个
+        实验写好脚本并调用 enqueue_experiment，随后由队列按并发上限顺序执行。
+        """
         logger.info("EXECUTE phase starting...")
 
         agent_type = plan.get("agent", "code")
+        batch = [item for item in (plan.get("experiments") or []) if isinstance(item, dict)]
         task_description = plan.get("task", "")
+        if batch:
+            task_description = self._batch_task_text(task_description, batch)
+            logger.info(f"leader 提交批量实验 {len(batch)} 项，由 {agent_type} 准备并入队")
 
+        before = {item["id"] for item in self.queue.items()}
         result = self.dispatcher.dispatch_worker(
             agent_type=agent_type,
             task=task_description,
             tool_registry=self.tools,
         )
 
+        queued = [item for item in self.queue.items() if item["id"] not in before]
+        if queued:
+            logger.info(f"本轮入队 {len(queued)} 个实验，按队列执行")
+            result.update(self._run_queue())
         return result
+
+    def _batch_task_text(self, task: str, batch: list) -> str:
+        lines = [
+            task.strip() or "Execute the following independent experiments.",
+            "",
+            "## Experiments to enqueue (in order)",
+        ]
+        for index, item in enumerate(batch, 1):
+            name = item.get("name") or f"run-{index}"
+            lines.append(f"{index}. name: {name}")
+            if item.get("task"):
+                lines.append(f"   task: {item['task']}")
+            if item.get("success_criteria"):
+                lines.append(f"   success_criteria: {item['success_criteria']}")
+        lines.extend(
+            [
+                "",
+                "For EACH experiment: write its own script, give it a unique `log_file` and "
+                "`result_file`, then call `enqueue_experiment`. Do NOT start training directly "
+                "with launch_experiment or run_shell — the harness runs the queue.",
+            ]
+        )
+        return "\n".join(lines)
+
+    def _fill_queue_slots(self, max_parallel: int):
+        """把 pending 项补到并发上限；启动失败记为 failed，不阻塞队列。"""
+        while len(self.queue.running()) < max_parallel:
+            pending = self.queue.pending()
+            if not pending:
+                return
+            item = pending[0]
+            env = {}
+            if item.get("gpu"):
+                env["CUDA_VISIBLE_DEVICES"] = str(item["gpu"])
+            try:
+                launched = self.execution_backend.launch_command(
+                    argv=["/bin/sh", "-c", item["command"]],
+                    log_file=item["log_file"],
+                    env=env,
+                )
+            except Exception as exc:
+                logger.error(f"队列项 {item['id']} 启动失败：{exc}")
+                self.queue.mark_terminal(item["id"], "failed", reason=f"launch failed: {exc}")
+                continue
+            self.queue.mark_running(item["id"], launched["pid"])
+            logger.info(f"队列启动 {item['id']} pid={launched['pid']}：{item['name']}")
+
+    def _log_age_minutes(self, log_file: str):
+        try:
+            path = self.workspace / str(log_file)
+            if not path.exists():
+                return None
+            return (time.time() - path.stat().st_mtime) / 60.0
+        except OSError:
+            return None
+
+    def _check_queue_health(self, active: list, max_runtime_h: float, stale_min: float):
+        """零 LLM 看门狗：退出即收尾，超时/日志停滞则强杀。"""
+        for item in list(active):
+            pid = item.get("pid")
+            if not pid:
+                self.queue.mark_terminal(item["id"], "failed", reason="no pid recorded")
+                continue
+
+            if not self.execution_backend.is_process_alive(int(pid)):
+                final = {}
+                try:
+                    final = self.execution_backend.final_status(int(pid)) or {}
+                except Exception as exc:
+                    logger.warning(f"读取 {pid} 终态失败：{exc}")
+                state = str(final.get("state", "unknown"))
+                success = final.get("success")
+                if success is False:
+                    status = "failed"
+                elif success is None and state == "unknown":
+                    # 重启后 _procs 为空，既无退出码也无可信终态：按失败处理，
+                    # 避免把“不知道结果”记成完成。
+                    status = "failed"
+                else:
+                    status = "done"
+                exit_code = None
+                if state.startswith("exit_"):
+                    try:
+                        exit_code = int(state.split("_", 1)[1])
+                    except ValueError:
+                        exit_code = None
+                self.queue.mark_terminal(
+                    item["id"], status, exit_code=exit_code, terminal_state=state
+                )
+                logger.info(f"队列完成 {item['id']}：{status}（state={state}）")
+                continue
+
+            started = item.get("started_at") or time.time()
+            elapsed_hours = (time.time() - started) / 3600.0
+            if max_runtime_h > 0 and elapsed_hours > max_runtime_h:
+                self.execution_backend.terminate(int(pid))
+                self.queue.mark_terminal(
+                    item["id"], "timeout",
+                    reason=f"exceeded max_runtime_hours={max_runtime_h:g}",
+                )
+                logger.warning(f"队列项 {item['id']} 超时，已终止 pid={pid}")
+                continue
+
+            if stale_min > 0:
+                age = self._log_age_minutes(item.get("log_file") or "")
+                if age is not None and age > stale_min:
+                    self.execution_backend.terminate(int(pid))
+                    self.queue.mark_terminal(
+                        item["id"], "stalled",
+                        reason=f"log idle for {age:.1f} min (>{stale_min:g})",
+                    )
+                    logger.warning(f"队列项 {item['id']} 日志停滞，已终止 pid={pid}")
+
+    def _run_queue(self) -> dict:
+        """推进队列到全部结束，然后逐项读取契约并裁决（监控期间零 LLM）。"""
+        poll = float(self.config.get("monitor", {}).get("poll_interval", 60) or 60)
+        poll = max(0.2, min(poll, 60.0))
+        max_parallel = max(1, int(self._experiment_cfg.get("max_parallel", 1) or 1))
+        max_runtime_h = float(self._experiment_cfg.get("max_runtime_hours", 0) or 0)
+        stale_min = float(self._experiment_cfg.get("log_stale_minutes", 0) or 0)
+
+        while self._running:
+            self._fill_queue_slots(max_parallel)
+            active = self.queue.running()
+            if not active and not self.queue.pending():
+                break
+            self._check_queue_health(active, max_runtime_h, stale_min)
+            if not self.queue.running() and not self.queue.pending():
+                break
+            time.sleep(poll)
+
+        return self._collect_queue_results()
+
+    def _collect_queue_results(self) -> dict:
+        """对每个已结束、未裁决的队列项读取它自己的 result 契约并裁决。"""
+        results = []
+        for item in self.queue.unjudged():
+            info = self._judge_contract(
+                item.get("result_file") or self._result_file,
+                archive=f"results/cycle_{self.cycle_count}_{item['id']}.json",
+            )
+            metrics = info.get("metrics") or {}
+            self.queue.mark_judged(item["id"], info.get("verdict", ""), info.get("reason", ""))
+            if self.ledger is not None:
+                try:
+                    self.ledger.record(
+                        cycle=self.cycle_count,
+                        hypothesis=item.get("hypothesis", ""),
+                        action="experiment",
+                        status=item.get("status", ""),
+                        metrics=metrics,
+                        pid=item.get("pid"),
+                        log_file=item.get("log_file", ""),
+                        conclusion=f"{item['id']} {item.get('name', '')}: {info.get('reason', '')}",
+                        verdict=info.get("verdict", ""),
+                    )
+                except Exception as exc:
+                    logger.warning(f"写 ledger 失败：{exc}")
+
+            if item.get("status") in ("timeout", "stalled"):
+                self.journal and self.journal.append_dead_end(
+                    f"{item['id']} {item.get('name', '')}: {item.get('reason', '')}"
+                )
+            results.append(
+                {
+                    "id": item["id"],
+                    "name": item.get("name", ""),
+                    "status": item.get("status"),
+                    "verdict": info.get("verdict", ""),
+                    "reason": item.get("reason") or info.get("reason", ""),
+                    "metrics": metrics,
+                    "elapsed_hours": item.get("elapsed_hours"),
+                    "log_file": item.get("log_file", ""),
+                    "result_file": item.get("result_file", ""),
+                }
+            )
+
+        primary = next((r for r in results if r.get("metrics")), results[0] if results else None)
+        return {
+            "experiment_launched": bool(results),
+            "experiment_status": (
+                "batch" if len(results) > 1 else (results[0]["status"] if results else "none")
+            ),
+            "queue_results": results,
+            "final_metrics": (primary or {}).get("metrics", {}),
+            "training_logs": "\n\n".join(
+                f"### {r['id']} {r['name']} [{r['status']}/{r['verdict']}]\n{r['reason']}"
+                for r in results
+            ),
+        }
+
+    def _resume_queue(self):
+        """重启后接续未完成队列：running 项按 pid 判活，pending 项继续启动。"""
+        if not self.queue.active():
+            return
+        logger.warning(
+            f"检测到未完成队列（running={len(self.queue.running())}，"
+            f"pending={len(self.queue.pending())}），继续监控"
+        )
+        self._run_queue()
 
     def _monitor_experiment(self, execute_result: dict) -> dict:
         """Monitor running experiment with ZERO LLM calls."""
@@ -705,7 +927,13 @@ class ResearchLoop:
         )
 
     def _judge_experiment(self) -> dict:
-        """读取结果契约并裁决本轮实验。
+        """读取本轮结果契约并裁决（兼容单实验路径）。"""
+        return self._judge_contract(
+            self._result_file, archive=f"results/cycle_{self.cycle_count}.json"
+        )
+
+    def _judge_contract(self, result_file: str, archive: str) -> dict:
+        """读取任意结果契约并裁决，归档后清空。
 
         机械层只判硬事实（契约缺失/非法、status 非 ok）；其余（赢/输/噪声/基线、
         闸门是否达成）交给 LLM 综合 metrics 列表判断（core.judge）。LLM 不可用时
@@ -718,18 +946,19 @@ class ResearchLoop:
         text = ""
         error = ""
         try:
-            text = self.execution_backend.read_file(self._result_file)
+            text = self.execution_backend.read_file(result_file)
             payload, error = verdict.parse_result_payload(text)
         except FileNotFoundError:
-            error = f"{self._result_file} 不存在：训练没有跑到最后一步"
+            error = f"{result_file} 不存在：训练没有跑到最后一步"
         except Exception as exc:  # 后端读取失败不该中断整轮
-            error = f"读取 {self._result_file} 失败：{exc}"
+            error = f"读取 {result_file} 失败：{exc}"
 
         metric_key = self._primary_metric(payload)
         if not metric_key:
             return {
                 "verdict": "",
                 "reason": "既没有声明 metrics，result.json 里也没有数值指标，无法裁决",
+                "metrics": {},
             }
 
         direction = self._metric_direction(metric_key)
@@ -767,13 +996,13 @@ class ResearchLoop:
         # invalid 而不是读取失败。
         if text:
             try:
-                self.execution_backend.write_file(
-                    f"results/cycle_{self.cycle_count}.json", text
-                )
-                self.execution_backend.write_file(self._result_file, "{}")
+                self.execution_backend.write_file(archive, text)
+                self.execution_backend.write_file(result_file, "{}")
             except Exception as exc:
-                logger.warning(f"归档 {self._result_file} 失败：{exc}")
+                logger.warning(f"归档 {result_file} 失败：{exc}")
 
+        metrics = (payload or {}).get("metrics")
+        info["metrics"] = metrics if isinstance(metrics, dict) else {}
         return info
 
     def _primary_metric(self, payload: Optional[dict] = None) -> str:
@@ -993,6 +1222,9 @@ class ResearchLoop:
                 context["open_human_questions"] = "\n".join(
                     f"- {e['id']} {e['question']}" for e in pending[:5]
                 )
+        queue_summary = self.queue.summary()
+        if queue_summary:
+            context["training_queue"] = queue_summary
         if self._idea_cfg.get("enabled", True):
             if self.brief.objective:
                 context["objective"] = self.brief.objective

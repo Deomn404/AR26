@@ -601,6 +601,10 @@ class ExecutionBackend:
         """
         return {"state": "unknown", "success": None}
 
+    def terminate(self, pid: int) -> bool:
+        """Best-effort kill for watchdog use (timeout / stalled training)."""
+        return False
+
 
 class LocalExecutionBackend(ExecutionBackend):
     """Current on-machine behavior."""
@@ -726,6 +730,35 @@ class LocalExecutionBackend(ExecutionBackend):
         if code is None:
             return {"state": "running", "success": None}
         return {"state": f"exit_{code}", "success": code == 0}
+
+    def terminate(self, pid: int) -> bool:
+        """先 SIGTERM 整个进程组，宽限 5s 后 SIGKILL。"""
+        import signal
+
+        try:
+            pgid = os.getpgid(int(pid))
+        except OSError:
+            pgid = None
+        try:
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                os.kill(int(pid), signal.SIGTERM)
+        except OSError:
+            return False
+
+        for _ in range(10):
+            time.sleep(0.5)
+            if not self.is_process_alive(int(pid)):
+                return True
+        try:
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(int(pid), signal.SIGKILL)
+        except OSError:
+            pass
+        return True
 
     def tail_file(self, path: str, lines: int = 50) -> list[str]:
         rel_path = normalize_relative_path(path)
