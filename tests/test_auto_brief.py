@@ -8,11 +8,11 @@ from core import brief
 from core.loop import ResearchLoop
 
 
-PLAIN_IDEA = """# 烟雾世界模型
+PLAIN_IDEA = """# 温度场预测模型
 
-目标：用未来多步预测监督驱动视觉估计器，把 MAE@50 降下来，同时保持 MAE@20。
+目标：用多步预测监督驱动序列预测器，把 MAE@50 降下来，同时保持 MAE@20。
 
-指标：MAE@50、MAE@20（越低越好），EAH@0.15（越高越好）。
+指标：MAE@50、MAE@20（越低越好），SSIM（越高越好）。
 
 验收：MAE@20 相对基线改善 10% 才算过闸门。
 
@@ -23,11 +23,11 @@ PLAIN_IDEA = """# 烟雾世界模型
 
 EXTRACTED = {
     "mode": "guided",
-    "objective": "用未来多步预测监督驱动视觉估计器，降低 MAE@50 与 MAE@20",
+    "objective": "用多步预测监督驱动序列预测器，降低 MAE@50 与 MAE@20",
     "metrics": [
         {"name": "MAE@50", "direction": "lower_better"},
         {"name": "MAE@20", "direction": "lower_better"},
-        {"name": "EAH@0.15", "direction": "higher_better"},
+        {"name": "SSIM", "direction": "higher_better"},
     ],
     "gate": {"type": "relative", "metric": "MAE@20", "improvement": 0.1},
     "current_stage": "R02",
@@ -83,7 +83,7 @@ class ExtractMetaTests(unittest.TestCase):
         brief.apply_meta(parsed, EXTRACTED, only_missing=True)
         self.assertEqual(parsed.objective, "手写目标")
         self.assertEqual(parsed.metrics[0], "MAE@50")
-        self.assertEqual(parsed.direction_for("EAH@0.15"), "higher_better")
+        self.assertEqual(parsed.direction_for("SSIM"), "higher_better")
         self.assertAlmostEqual(parsed.gate_relative["improvement"], 0.10)
 
 
@@ -102,7 +102,7 @@ class AutoExtractLoopTests(unittest.TestCase):
         self.loop._prepare_idea()
 
         self.assertEqual(stub.calls, 1)
-        self.assertEqual(self.loop.brief.metrics, ["MAE@50", "MAE@20", "EAH@0.15"])
+        self.assertEqual(self.loop.brief.metrics, ["MAE@50", "MAE@20", "SSIM"])
         self.assertEqual(self.loop.brief.direction_for("MAE@20"), "lower_better")
         self.assertAlmostEqual(self.loop.brief.gate_relative["improvement"], 0.10)
         self.assertEqual(self.loop.brief.constraints, ["不删除原始基线", "未来真值只能用于监督"])
@@ -114,7 +114,7 @@ class AutoExtractLoopTests(unittest.TestCase):
         context = {}
         self.loop._enrich_context(context)
         self.assertIn("MAE@20", context["objective"] + " " + context.get("constraints", ""))
-        self.assertIn("EAH", self.loop._brief_text())
+        self.assertIn("SSIM", self.loop._brief_text())
 
     def test_second_run_uses_cache(self):
         stub = StubDispatcher(json.dumps(EXTRACTED, ensure_ascii=False))
@@ -127,7 +127,7 @@ class AutoExtractLoopTests(unittest.TestCase):
         restarted._prepare_idea()
 
         self.assertEqual(stub.calls, 1)  # 只解析一次
-        self.assertEqual(restarted.brief.metrics, ["MAE@50", "MAE@20", "EAH@0.15"])
+        self.assertEqual(restarted.brief.metrics, ["MAE@50", "MAE@20", "SSIM"])
 
     def test_document_change_invalidates_cache(self):
         stub = StubDispatcher(json.dumps(EXTRACTED, ensure_ascii=False))
@@ -250,7 +250,7 @@ class WorkspaceDocTests(unittest.TestCase):
         loop._prepare_idea()
 
         self.assertEqual(loop.brief.path.name, "IDEA.md")
-        self.assertEqual(loop.brief.metrics, ["MAE@50", "MAE@20", "EAH@0.15"])
+        self.assertEqual(loop.brief.metrics, ["MAE@50", "MAE@20", "SSIM"])
 
 
 if __name__ == "__main__":

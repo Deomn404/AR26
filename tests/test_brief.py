@@ -247,7 +247,7 @@ objective: "把长程预测误差降下来"
 metric: MAE@50
 extra_metrics:
   - MAE@20
-  - EAH@0.15
+  - SSIM
 direction: lower_better
 gate:
   relative_to: baseline
@@ -267,7 +267,7 @@ constraints:
 class BriefExtendedFieldTests(unittest.TestCase):
     def test_metrics_list_stage_and_relative_gate(self):
         parsed = brief.parse_brief(RELATIVE_GATE_BRIEF)
-        self.assertEqual(parsed.metrics, ["MAE@50", "MAE@20", "EAH@0.15"])
+        self.assertEqual(parsed.metrics, ["MAE@50", "MAE@20", "SSIM"])
         self.assertEqual(parsed.metric, "MAE@50")
         self.assertEqual(parsed.direction_for("MAE@50"), "lower_better")
         self.assertEqual(parsed.current_stage, "R04")
@@ -283,26 +283,26 @@ class BriefExtendedFieldTests(unittest.TestCase):
 
     def test_metrics_list_with_per_metric_direction(self):
         parsed = brief.parse_brief("""---
-metrics: [MAE@50, EAH@0.15]
-direction: {MAE@50: lower_better, EAH@0.15: higher_better}
-gate: 0.1584
+metrics: [MAE@50, SSIM]
+direction: {MAE@50: lower_better, SSIM: higher_better}
+gate: 0.9000
 ---
 
 body""")
-        self.assertEqual(parsed.metrics, ["MAE@50", "EAH@0.15"])
+        self.assertEqual(parsed.metrics, ["MAE@50", "SSIM"])
         self.assertEqual(parsed.direction_for("MAE@50"), "lower_better")
-        self.assertEqual(parsed.direction_for("EAH@0.15"), "higher_better")
+        self.assertEqual(parsed.direction_for("SSIM"), "higher_better")
         meta = parsed.render_meta()
         self.assertIn("MAE@50 (lower_better)", meta)
-        self.assertIn("EAH@0.15 (higher_better)", meta)
+        self.assertIn("SSIM (higher_better)", meta)
 
     def test_gate_string_with_operator(self):
         parsed = brief.parse_brief(
-            '---\nmetric: MAE@50\ndirection: lower_better\ngate: "<= 0.1584"\n---\n\nbody'
+            '---\nmetric: MAE@50\ndirection: lower_better\ngate: "<= 0.9000"\n---\n\nbody'
         )
-        self.assertAlmostEqual(parsed.gate, 0.1584)
+        self.assertAlmostEqual(parsed.gate, 0.9000)
         self.assertEqual(parsed.gate_op, "<=")
-        self.assertIn("<= 0.1584", parsed.render_meta())
+        self.assertIn("<= 0.9", parsed.render_meta())
 
     def test_import_plan_mode_parsed(self):
         parsed = brief.parse_brief("---\nmode: import_plan\nobjective: x\n---\n\nbody")
@@ -345,7 +345,7 @@ class ImportPlanTests(unittest.TestCase):
         )
         text = (
             "---\nmode: import_plan\n"
-            'objective: "建成 SmokeWM V1.0"\ncurrent_stage: "R02"\n---\n\n'
+            'objective: "建成 DemoWM V1.0"\ncurrent_stage: "R02"\n---\n\n'
             + body
             + "\n\n# 附录\n\n无关内容。"
         )
@@ -511,7 +511,7 @@ class ImportPlanLoopTests(unittest.TestCase):
             f"# {i}、Phase {i}：任务 {i}\n\n阶段说明 {i}。" for i in range(3)
         )
         (self.project_dir / "PROJECT_BRIEF.md").write_text(
-            "---\nmode: import_plan\nobjective: \"建成 SmokeWM\"\n---\n\n" + body
+            "---\nmode: import_plan\nobjective: \"建成 DemoWM\"\n---\n\n" + body
         )
         self.loop = ResearchLoop(
             config={

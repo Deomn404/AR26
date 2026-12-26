@@ -16,9 +16,9 @@ project:
 #   mode: guided            # guided：正文即总目标；explore：只给方向，由 leader 生成 PLAN.md；
 #                           # import_plan：用户已写好长计划，机械解析成 PLAN.md（不调用 LLM）
 #   objective: "把主指标提到 X 以上"
-#   metrics: [MAE@50, MAE@20, EAH@0.15]   # 指标列表：一起写进 result.json，由 LLM 综合裁决
+#   metrics: [MAE@50, MAE@20, SSIM]   # 指标列表：一起写进 result.json，由 LLM 综合裁决
 #   direction: lower_better               # 也可写成每指标映射 {MAE@50: lower_better, ...}
-#   gate: 0.1584            # 绝对阈值；也可 "<= 0.1584"
+#   gate: 0.90              # 绝对阈值；也可 "<= 0.90"
 #   # 或相对式（需已有基线测量）：
 #   # gate: {relative_to: baseline, improvement: 10%, metric: MAE@20}
 #   current_stage: "R02"    # 当前阶段指针，每轮注入 leader 上下文

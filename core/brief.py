@@ -14,7 +14,7 @@ front-matter 格式示例：
     objective: "把 score 提升到 0.995 以上"
     metrics: [score, val_mse]           # 指标列表：裁决由 LLM 综合判断
     direction: higher_better            # 也可写成每指标映射 {score: higher_better}
-    gate: 0.995             # 也可写成 "<= 0.1584" 或相对式：
+    gate: 0.995             # 也可写成 "<= 0.9000" 或相对式：
     # gate: {relative_to: baseline, improvement: 10%, metric: MAE@20}
     current_stage: "R02"    # 当前阶段指针，每轮注入 leader 上下文
     constraints:
@@ -174,7 +174,7 @@ def _normalize_gate(value) -> tuple[Optional[float], Optional[dict], str]:
 
     支持三种写法：
         gate: 0.995                          # 绝对阈值，方向取自 direction
-        gate: "<= 0.1584"                    # 绝对阈值 + 显式比较符
+        gate: "<= 0.9000"                    # 绝对阈值 + 显式比较符
         gate: {relative_to: baseline, improvement: 10%, metric: MAE@20}
     """
     if value is None or value == "":

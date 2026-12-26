@@ -11,7 +11,7 @@ BRIEF = parse_brief("""---
 objective: "把长程 MAE 降下来"
 metrics: [MAE@50, MAE@20]
 direction: {MAE@50: lower_better, MAE@20: lower_better}
-gate: 0.1584
+gate: 0.9000
 ---
 
 body""")
@@ -42,7 +42,7 @@ class JudgeResultTests(unittest.TestCase):
     def test_llm_verdict_overrides_mechanical(self):
         dispatcher = FakeDispatcher(
             '{"verdict": "win", "gate_met": false, "metric_focus": "MAE@20", '
-            '"reason": "MAE@20 明显下降", "gate_reason": "还没到 0.1584"}'
+            '"reason": "MAE@20 明显下降", "gate_reason": "还没到 0.9000"}'
         )
 
         info = judge.judge_result(
