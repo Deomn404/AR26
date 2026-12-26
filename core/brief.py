@@ -694,11 +694,11 @@ metadata for an autonomous research harness. Return ONLY a JSON object:
 
 Rules:
 - metrics: list the metrics the final evaluation reports and that the document
-  treats as results (e.g. score, MAE@50, accuracy, EAH). EXCLUDE intermediate
+  treats as results (e.g. score, MAE@50, accuracy, F1). EXCLUDE intermediate
   training logs such as per-step loss or optimizer internals, unless the document
   explicitly uses them as acceptance metrics. Direction comes from how the
   document describes it (error/loss/MAE on the reported metric = lower_better;
-  accuracy/score/EAH = higher_better). Keep the document's exact metric names.
+  accuracy/score/F1 = higher_better). Keep the document's exact metric names.
 - mode: "import_plan" ONLY if the document already contains an explicit staged
   plan with per-stage goals or acceptance (phases, batches, milestone tables).
   A short "what to try / steps" list is NOT a plan → use "guided".
