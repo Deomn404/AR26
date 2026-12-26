@@ -92,6 +92,23 @@ agent:
     leader: { provider: "anthropic", model: "claude-opus-4-6" }
     code:   { provider: "anthropic", model: "claude-sonnet-4-6" }
     # writing / idea 不写则回落到 model
+    # 某个角色也可以走 Claude Code 命令行并接第三方模型（如 deepseek）。
+    # base_url 填 Anthropic 格式端点的根地址（不含 /v1），需先 npm i -g @anthropic-ai/claude-code
+    # code:
+    #   provider: "claude_cli"
+    #   model: "deepseek-v4.1-flash"
+    #   base_url: "https://your-gateway"
+    #   api_key_env: "YOUR_GATEWAY_API_KEY"
+  # claude_code_native_tools: true  # code 走 claude_cli 时，开放 Claude Code 自带的
+  #                                # 读写文件和命令行工具。训练仍须经队列启动
+  #                                # （coder_helper/launch.py），命令行工具带危险命令拦截
+  # claude_code_limits: { idle_tool_calls: 40, first_artifact_minutes: 8, max_session_minutes: 30 }
+  #                                # 单会话强制停止条件，见下文「三层分工」
+
+planner:                  # code 任务先拆成几步再执行
+  enabled: true
+  max_steps: 5            # 每步一个主文件 + 一条验收命令；拆不好则降级为单步
+  role: "planner"         # 用 agent.profiles.planner 指定便宜模型；不配则用全局模型
 
 idea:
   source_file: ""          # IDEA 文档路径（相对项目）；空 = PROJECT_BRIEF.md
@@ -112,8 +129,11 @@ human:
 
 experiment:
   max_parallel: 1          # 队列并发上限，超出留在 pending
-  max_runtime_hours: 6     # 单项超时强杀（0 = 不限）
-  log_stale_minutes: 30    # 日志停更判定挂死（0 = 不检测）
+  max_runtime_hours: 0     # 单项训练超时（0 = 不限）
+  log_stale_minutes: 0     # 日志停更判定挂死（0 = 不检测）
+
+safety:
+  stale_state_hours: 48    # state 长时间停在 running 只告警，不终止训练
 
 queue:
   max_items: 20            # pending 上限
@@ -134,6 +154,53 @@ constraints:
 ---
 ```
 
+## 三层分工：leader 定方向，planner 拆步骤，执行者逐步交付
+
+把 `agent.profiles.code` 配成 `claude_cli` 并打开 `agent.claude_code_native_tools` 后，
+code 任务不再交给执行者一口气做完，而是：
+
+| 层 | 用谁 | 做什么 |
+|---|---|---|
+| 方向 | leader | 给出 `analysis`（带指标名 + 数值 + Δ）、`roadmap`（标出【本轮】）和一个带验收四要素的任务 |
+| 拆分 | planner（便宜模型） | 把任务拆成不超过 `planner.max_steps` 步，每步一个主文件、一条验收命令 |
+| 执行 | Claude Code | 每步一个会话，做完立刻停 |
+
+拆分结果由代码校验，不依赖模型自觉：步数上限、路径禁止绝对路径和 `..`、每步必须有
+验收命令；不合格时重新拆分一次，仍不合格降级为单步执行。leader 直接提交的批量实验
+（`experiments`）不拆分。
+
+执行规则（`core/loop.py`）：
+
+- **逐步串行**，某步没有产生任何文件改动时自动重试一次，重试时提示「先写骨架」；
+- 依赖某一步的后续步骤，在该步失败时跳过；
+- 整轮写入 `workspace/runs/_harness/<时间戳>_plan.json`：每步的状态、耗时、日志、
+  产物、验收输出，以及自证告警。
+
+Claude Code 会话（`core/agents.py`）以事件流读取，框架按**工作区真实文件变化**判断
+交付，不看模型自述，并强制停止三种空转：
+
+| 条件 | 默认值 | 配置项 |
+|---|---|---|
+| 连续多次工具调用零改动 | 40 次 | `agent.claude_code_limits.idle_tool_calls` |
+| 开始后一直没有首个产物 | 8 分钟 | `agent.claude_code_limits.first_artifact_minutes` |
+| 单个会话时长上限 | 30 分钟 | `agent.claude_code_limits.max_session_minutes` |
+
+工具纪律写进了会话规则，并由 Bash 前置钩子在代码层拦截：禁止从根目录做全仓递归搜索
+（`grep -rn .`），禁止用 `cat` 整份读取长文件（超过 300 行须改用 Read 带行数范围）。
+验收命令只读取本步产物记为 `info`；只检查本步新建的文件是否存在属于自证，记为
+`warning` 并写入执行记录。
+
+**长训练**：`experiment.max_runtime_hours` 与 `log_stale_minutes` 默认都是 0（不限），
+`safety.stale_state_hours` 默认 48 小时且只告警。训练跑数小时属正常，只有「进程退出」
+或「写出结果契约」才算结束；想恢复超时强杀时再自行调小。
+
+**限流**：设置了 `agent.max_cycles_per_hour` 时，启动日志会明确写出还要等多久；这段
+等待是节流，不是进程卡死。
+
+说明：分步执行靠本地工作区快照判断交付，目前只在 `execution.mode: local` 下启用。
+Claude Code 事件流的字段以本仓库测试里的样例为准，接入真实 CLI 前请先用一个小任务
+试跑一次。
+
 ## 人类如何介入
 
 - **需要拍板时**：`workspace/HUMAN_QUESTIONS.md` 会追加问题（原因、2–4 个选项）。
@@ -149,7 +216,9 @@ constraints:
 - 新增对齐门与路线切换机制，防止长跑偏离总目标；
 - 新增 LLM 裁决层与 `result.json` 契约、连续无效硬停；
 - 新增人类决策队列；
-- Agent 工具调用改为 SDK 原生 function calling（CLI provider 保留文本协议）。
+- Agent 工具调用改为 SDK 原生 function calling（CLI provider 保留文本协议）；
+- 新增三层分工（leader / planner / Claude Code 逐步执行）、工作区快照交付判定与
+  会话强制停止机制。
 
 ## 测试
 

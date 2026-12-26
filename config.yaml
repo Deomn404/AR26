@@ -41,6 +41,13 @@ idea:
   alignment: true                 # 每轮实验决策前判定「是否偏离总目标」，偏离则打回重想
   alignment_role: "guard"         # 判定用哪个 LLM profile；未配置 guard 时回落 default（便宜模型）
 
+# --- 任务拆分：leader 定方向，planner 拆步骤，执行者每步一个会话 ---
+planner:
+  enabled: true                   # code 任务先拆成几步再执行；leader 的批量实验（experiments）不拆
+  max_steps: 5                    # 每个任务最多拆成几步；超过则要求重新拆分，仍不合格降级为单步
+  role: "planner"                 # 拆分用哪个 profile（建议配便宜的模型）；未配置时回落 default
+  verify_timeout: 300             # 每步验收命令的超时（秒）
+
 human:
   enabled: true                   # 高置信度需人类拍板的问题写入 workspace/HUMAN_QUESTIONS.md，
                                   # 重启后读取人类回答并作为最高优先级依据注入 leader
@@ -121,10 +128,35 @@ agent:
     code:                         # 代码代理：写实现、起实验、读日志
       provider: "anthropic"
       model: "claude-sonnet-4-6"
+    # 也可以让某个角色走 Claude Code 命令行并接第三方模型（如 deepseek）：
+    # 填 base_url 后，端点 / 密钥 / 模型会以 ANTHROPIC_* 环境变量交给 `claude -p`，
+    # 所以该端点必须是 Anthropic 格式（/v1/messages）。base_url 填不含 /v1 的根地址。
+    # 需先安装：npm i -g @anthropic-ai/claude-code
+    # code:
+    #   provider: "claude_cli"
+    #   model: "deepseek-v4.1-flash"
+    #   base_url: "https://your-gateway"        # 或 https://api.deepseek.com
+    #   api_key_env: "YOUR_GATEWAY_API_KEY"
+    # planner:                        # 任务拆分用的便宜模型；不写则回落 default
+    #   provider: "deepseek"
+    #   model: "deepseek-chat"
 
   # 工具调用协议：auto = SDK 型 provider 用原生 function calling，CLI 型 provider
   # 退回 <tool_call> 文本协议；text = 强制文本协议（仅调试用）。
   tool_protocol: "auto"
+
+  # code 角色为 claude_cli 时，是否开放 Claude Code 自带的读写文件和命令行工具。
+  # 开启后训练仍必须通过框架的启动命令挂进队列（保留监控 / 超时 / 裁决），
+  # 命令行工具执行前会经过与 run_shell 相同的危险命令拦截。
+  claude_code_native_tools: false
+  # Claude Code 单个会话的强制停止条件（按工作区的真实文件变化判断，不看模型自述）：
+  #   idle_tool_calls        连续多少次工具调用零改动则终止
+  #   first_artifact_minutes 开始后多少分钟仍没有首个产物则终止
+  #   max_session_minutes    单会话时长上限
+  claude_code_limits:
+    idle_tool_calls: 40
+    first_artifact_minutes: 8
+    max_session_minutes: 30
 
   max_cycles: -1                  # -1 = run forever
   max_steps_per_cycle: 3          # Max worker dispatches per cycle
@@ -158,7 +190,7 @@ safety:
   # Zero-cost violation scanner (pure functions over state.json + ledger).
   enabled: true
   fail_threshold: 3               # Flag after this many consecutive no-progress cycles
-  stale_state_hours: 6            # Flag if state has been "running" this long without an update
+  stale_state_hours: 48           # state 停在 running 超过这么久则告警（仅提示，不终止训练）
 
 gates:
   # Advisory phase gate: tells the leader whether the best metric clears a bar.
@@ -196,7 +228,7 @@ monitor:
 experiment:
   mandatory_dry_run: true         # Always dry-run before real training
   max_parallel: 1                 # 训练队列并发上限；超出留在 pending
-  max_runtime_hours: 0            # 单项训练超时（0 = 不限），超时由看门狗强杀
+  max_runtime_hours: 0            # 单项训练超时（0 = 不限）。长训练数小时属正常，只有进程退出或写出结果契约才算结束
   log_stale_minutes: 0            # 日志停更多少分钟判定挂死（0 = 不检测）
   log_tail_lines: 50              # Lines to capture from training log
 

@@ -20,11 +20,19 @@ tool-use protocol, and the CLI providers are simply text oracles.
 import json
 import logging
 import os
+import queue
 import re
+import signal
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
+
+from . import workspace_snapshot
 
 logger = logging.getLogger("autoresearcher.agents")
 
@@ -58,6 +66,11 @@ class LeaderDecision(BaseModel):
     human_question: str = ""
     human_options: list = Field(default_factory=list)
     experiments: list = Field(default_factory=list)
+    # 三段式决策：analysis（带指标名 + 数值 + Δ 的分析）、roadmap（到各阶段闸门的
+    # 路线图，标出本轮）、acceptance（任务的验收四要素）。
+    analysis: str = ""
+    roadmap: str = ""
+    acceptance: dict = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _require_human_question(self):
@@ -181,6 +194,7 @@ class AgentDispatcher:
         "leader": ("leader", "default"),
         "worker": ("worker", "default"),
         "guard": ("guard", "default"),
+        "planner": ("planner", "default"),
     }
 
     def __init__(
@@ -195,6 +209,10 @@ class AgentDispatcher:
         auth_token_env: str = "",
         profiles: Optional[dict] = None,
         tool_protocol: str = "auto",
+        native_coder_tools: bool = False,
+        coder_workspace: Optional[str] = None,
+        queue_max_items: int = 20,
+        native_coder_limits: Optional[dict] = None,
     ):
         # "auto"：SDK 型 provider 用原生 function calling，CLI 型 provider 只能用
         # 文本协议；"text"：强制文本协议（保留给 CLI provider 与回归测试）。
@@ -238,7 +256,10 @@ class AgentDispatcher:
             }
             # 换服务商却没给 base_url 时会静默打到 SDK 默认端点（拿着 B 家的 key
             # 去请求 A 家），启动时就报错，比训练前才 401 更容易定位。
-            if not same_vendor and not merged["base_url"]:
+            # CLI 型 provider 可以不填 base_url（沿用 CLI 自己的登录态）。
+            if not same_vendor and not merged["base_url"] and provider not in (
+                "claude_cli", "codex_cli"
+            ):
                 raise ValueError(
                     f"agent.profiles.{role} 更换了服务商（{provider}）但没填 base_url"
                 )
@@ -253,6 +274,11 @@ class AgentDispatcher:
         self.api_key = default["api_key"]
         self.auth_token = default["auth_token"]
         self._leader_history = []
+        # Claude Code 自带工具模式（见 _run_native_coder）。
+        self.native_coder_tools = bool(native_coder_tools)
+        self.coder_workspace = coder_workspace
+        self.queue_max_items = max(1, int(queue_max_items or 20))
+        self.native_coder_limits = dict(native_coder_limits or {})
         # 启动时把每个角色最终解析到的模型打出来，避免 profile 写错却静默回落。
         for name, prof in self.llm_profiles.items():
             logger.info(
@@ -394,7 +420,8 @@ class AgentDispatcher:
             return None, f"{loc}: {first.get('msg', '校验失败')}"
         return decision.model_dump(), ""
 
-    def dispatch_worker(self, agent_type: str, task: str, tool_registry) -> dict:
+    def dispatch_worker(self, agent_type: str, task: str, tool_registry,
+                       stream_log=None) -> dict:
         """Dispatch a task to a worker agent and run its tool-use loop.
 
         Workers are stateless across dispatches — each call starts with a
@@ -455,6 +482,23 @@ class AgentDispatcher:
 
         # SDK 型 provider 走原生 function calling：格式由厂商保证，模型要么返回
         # 合法调用结构，要么就不调用工具，不存在“把调用写进代码块”的漂移。
+        if self._uses_native_coder_tools(agent_type, worker_profile):
+            logger.info(f"Worker {agent_type}: Claude Code native tools")
+            stats = self._run_native_coder(
+                task, system_prompt, worker_profile, stream_log=stream_log
+            )
+            result = self._parse_worker_response(stats["text"], agent_type, [])
+            result["coder_stats"] = {
+                "stop_reason": stats["stop_reason"],
+                "tool_calls": stats["tool_calls"],
+                "returncode": stats["returncode"],
+            }
+            if stats["stop_reason"] != "completed":
+                logger.warning(f"Claude Code 会话提前结束：{stats['stop_reason']}")
+                result["response"] += f"\n\n[session ended: {stats['stop_reason']}]"
+            logger.info(f"Worker {agent_type} completed: {str(result)[:200]}")
+            return result
+
         if self._use_native_tools(worker_profile, tool_defs):
             logger.info(f"Worker {agent_type}: native tool calling")
             last_response, tool_results_log = self._run_native_worker(
@@ -884,10 +928,11 @@ class AgentDispatcher:
         return "\n".join(parts)
 
     def _run_cli(self, argv: list, prompt: str, tool_label: str, install_hint: str,
-                 use_stdin: bool = False) -> str:
+                 use_stdin: bool = False, env_overrides: Optional[dict] = None) -> str:
         """Invoke a headless CLI tool and return its stdout as the assistant reply."""
         import subprocess
 
+        env = {**os.environ, **env_overrides} if env_overrides else None
         try:
             if use_stdin:
                 result = subprocess.run(
@@ -895,16 +940,17 @@ class AgentDispatcher:
                     input=prompt,
                     capture_output=True,
                     text=True,
-                    timeout=600,
                     check=False,
+                    env=env,
+                    timeout=600,
                 )
             else:
                 result = subprocess.run(
                     argv + [prompt],
                     capture_output=True,
                     text=True,
-                    timeout=600,
                     check=False,
+                    timeout=600,
                 )
         except FileNotFoundError:
             logger.warning(
@@ -933,7 +979,12 @@ class AgentDispatcher:
         return (result.stdout or "").strip()
 
     def _call_claude_cli(self, system: str, messages: list, profile: Optional[dict] = None) -> str:
-        """Headless dispatch via the `claude` CLI, billed against a Pro / Max subscription.
+        """Headless dispatch via the `claude` CLI (Claude Code).
+
+        Without `base_url` the CLI uses its own sign-in (Pro / Max subscription).
+        With `base_url` the profile's endpoint / key / model are exported as the
+        ANTHROPIC_* environment variables, so the CLI talks to any
+        Anthropic-compatible endpoint (e.g. DeepSeek behind a relay gateway).
 
         `--tools ""` disables every built-in tool so the CLI degrades to a
         pure text oracle. This is required for our <tool_call> protocol
@@ -951,7 +1002,307 @@ class AgentDispatcher:
             tool_label="claude",
             install_hint="npm i -g @anthropic-ai/claude-code && run `claude` once to sign in",
             use_stdin=True,
+            env_overrides=self._claude_cli_env(profile),
         )
+
+    NATIVE_CODER_TOOLS = ("Read", "Edit", "Write", "Bash", "TodoWrite")
+
+    def _uses_native_coder_tools(self, agent_type: str, profile: dict) -> bool:
+        """code 角色走 claude_cli 且开启开关时，让 Claude Code 用它自带的工具干活。"""
+        return (
+            self.native_coder_tools
+            and agent_type == "code"
+            and profile["provider"] == "claude_cli"
+            and bool(self.coder_workspace)
+        )
+
+    def _run_native_coder(self, task: str, system: str, profile: dict,
+                          watch_root=None, stream_log=None) -> dict:
+        """让 Claude Code 带着自带工具（Read / Edit / Write / Bash）完成一次代码任务。
+
+        工作目录是实验工作区，读写文件工具默认只能落在其中。训练不能直接用 Bash
+        起进程（框架会丢失进程、超时和裁决），必须通过 coder_helper/launch.py 挂进
+        队列；Bash 每次执行前先经过 coder_helper/hook_bash.py 的命令校验。
+
+        会话以事件流方式读取（stream-json），框架据此计数工具调用并在工作区做快照：
+        连续多次调用零改动、长时间没有首个产物、超过会话时长上限，都会被强制终止。
+        返回 {"text", "tool_calls", "stop_reason", "returncode"}。
+        """
+        helper = Path(__file__).resolve().parent / "coder_helper"
+        workspace = Path(self.coder_workspace).resolve()
+        python = f'"{sys.executable}"'
+        hook_settings = json.dumps({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [{
+                        "type": "command",
+                        "command": f'{python} "{helper / "hook_bash.py"}"',
+                        "timeout": 10,
+                    }],
+                }],
+            },
+        })
+        launcher = (
+            f'{python} "{helper / "launch.py"}" '
+            f'--workspace "{workspace}" --max-items {self.queue_max_items}'
+        )
+        limits = self.native_coder_limits
+        rules = f"""You are running inside Claude Code with its native tools: Read, Edit, Write, Bash, TodoWrite.
+Your working directory is the experiment workspace: {workspace}. Stay inside it.
+
+How the harness tools named in the rest of these instructions map to what you have here:
+- write_file / read_file / list_files / search_code -> Write / Edit / Read / Bash (ls, grep)
+- run_shell -> Bash, for short commands only (tests, dry runs, inspections; well under two minutes)
+- enqueue_experiment / launch_experiment -> the launcher command below
+
+Long-running training must go through the harness queue so it can be tracked, timed out and judged.
+Start a training run ONLY with this command (log and result paths are relative to the workspace):
+
+    {launcher} --name "<run name>" --log "<log file>" --result "<result file>" -- <training command>
+
+It prints one JSON line such as {{"status": "queued", "id": "T1"}}. The harness starts the run
+afterwards, watches it, and reads the result file; you do not need to wait for it.
+
+Never start training from Bash in the background (&, nohup, tmux, setsid) and never write to
+queue.json or state.json. Bash commands that hit the harness blocklist (rm, sudo, ...) are
+rejected by a hook with an explanation; use a safer command instead.
+
+## Working discipline (enforced by the harness; breaking it wastes the session)
+1. Start with TodoWrite: list the 3-5 concrete steps you will take.
+2. Locate code with a scoped search: grep inside the directory or file the task names.
+   Never search the whole workspace (no `grep -rn .` from the root).
+3. Read with a line range (Read offset / limit). Never `cat` a whole file; read only the
+   function or section you need.
+4. Change files with Edit, or Write for a new file.
+5. Run the step's acceptance command after the change; it must pass.
+6. Deliver, then stop: once the step's file exists and its acceptance command passes,
+   write your final report and end the session. Do not explore further, do not refactor,
+   do not start anything the task did not ask for.
+
+The harness watches the workspace, not your words: delivery is judged by real file changes.
+It ends the session after {limits.get('idle_tool_calls', 40)} tool calls in a row that change
+nothing, when nothing has been written for {limits.get('first_artifact_minutes', 8)} minutes,
+or after {limits.get('max_session_minutes', 30)} minutes.
+"""
+        prompt = self._flatten_for_cli(
+            f"{rules}\n\n{system.strip()}",
+            [{"role": "user", "content": task}],
+        )
+        return self._run_claude_stream(
+            argv=[
+                "claude", "-p", "--output-format", "stream-json", "--verbose",
+                "--allowedTools", ",".join(self.NATIVE_CODER_TOOLS),
+                "--settings", hook_settings,
+            ],
+            prompt=prompt,
+            profile=profile,
+            cwd=str(workspace),
+            watch_root=workspace if watch_root is None else watch_root,
+            stream_log=stream_log,
+        )
+
+    # 流式会话的默认上限；可由 agent.claude_code_limits 覆盖。
+    DEFAULT_CODER_LIMITS = {
+        "idle_tool_calls": 40,          # 连续多少次工具调用零改动则终止
+        "first_artifact_minutes": 8,   # 多少分钟没有首个产物则终止
+        "max_session_minutes": 30,     # 单个会话的时长上限
+    }
+
+    def _coder_limits(self) -> dict:
+        return {**self.DEFAULT_CODER_LIMITS, **self.native_coder_limits}
+
+    def _run_claude_stream(self, argv: list, prompt: str, profile: dict, cwd: str,
+                           watch_root=None, stream_log=None) -> dict:
+        """启动 `claude -p`，逐行读取事件流，按工作区变化与时间上限强制停止。"""
+        limits = self._coder_limits()
+        session_limit = float(limits["max_session_minutes"]) * 60
+        first_limit = float(limits["first_artifact_minutes"]) * 60
+        idle_limit = int(limits["idle_tool_calls"])
+
+        env = {**os.environ, **self._claude_cli_env(profile)}
+        stderr_sink = subprocess.DEVNULL
+        log_handle = None
+        if stream_log is not None:
+            try:
+                Path(stream_log).parent.mkdir(parents=True, exist_ok=True)
+                log_handle = open(Path(stream_log), "w", encoding="utf-8")
+                stderr_sink = open(
+                    Path(stream_log).with_suffix(".stderr.log"), "w", encoding="utf-8"
+                )
+            except OSError:
+                log_handle, stderr_sink = None, subprocess.DEVNULL
+
+        stats = {"text": "", "tool_calls": 0, "stop_reason": "completed", "returncode": 0}
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_sink,
+                text=True,
+                env=env,
+                cwd=cwd,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            logger.warning(
+                "claude CLI not found on PATH. Install: npm i -g @anthropic-ai/claude-code"
+            )
+            stats["stop_reason"] = "cli_missing"
+            return stats
+
+        lines: "queue.Queue" = queue.Queue()
+
+        def _reader():
+            try:
+                for line in proc.stdout:
+                    lines.put(line)
+            except (OSError, ValueError):
+                pass
+            finally:
+                lines.put(None)
+
+        threading.Thread(target=_reader, daemon=True).start()
+        try:
+            proc.stdin.write(prompt)
+            proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+
+        started = time.time()
+        baseline = workspace_snapshot.snapshot(watch_root) if watch_root else None
+        has_artifact = baseline is None
+        dirty = False
+        calls_since_change = 0
+        last_snapshot = time.time()
+        text_parts: list = []
+        saw_event = False
+
+        def _stop(reason: str) -> str:
+            stats["stop_reason"] = reason
+            logger.warning(f"Claude Code 会话被终止：{reason}（工具调用 {stats['tool_calls']} 次）")
+            self._terminate_session(proc)
+            return reason
+
+        while stats["stop_reason"] == "completed":
+            try:
+                line = lines.get(timeout=2.0)
+            except queue.Empty:
+                line = ""
+            now = time.time()
+            elapsed = now - started
+            if line is None:
+                break
+
+            if line:
+                stripped = line.strip()
+                if log_handle is not None:
+                    log_handle.write(line)
+                event = None
+                if stripped.startswith("{"):
+                    try:
+                        event = json.loads(stripped)
+                    except ValueError:
+                        event = None
+                if isinstance(event, dict):
+                    saw_event = True
+                    if event.get("type") == "assistant":
+                        content = (event.get("message") or {}).get("content") or []
+                        for block in content:
+                            if isinstance(block, dict) and block.get("type") == "text":
+                                text_parts.append(str(block.get("text") or ""))
+                            elif isinstance(block, dict) and block.get("type") == "tool_use":
+                                stats["tool_calls"] += 1
+                                calls_since_change += 1
+                                dirty = True
+                    elif event.get("type") == "result":
+                        result_text = str(event.get("result") or "")
+                        if result_text:
+                            stats["text"] = result_text
+                        if event.get("is_error"):
+                            stats["returncode"] = 1
+                elif not saw_event and stripped:
+                    # CLI 没有按事件流输出时，把原始输出当作回复。
+                    text_parts.append(stripped)
+
+            if watch_root is not None and (dirty or now - last_snapshot >= 2.0):
+                current = workspace_snapshot.snapshot(watch_root)
+                if current != baseline:
+                    baseline = current
+                    calls_since_change = 0
+                    has_artifact = True
+                last_snapshot = now
+                dirty = False
+
+            if session_limit > 0 and elapsed > session_limit:
+                _stop("session_timeout")
+            elif first_limit > 0 and elapsed > first_limit and not has_artifact:
+                _stop("no_first_artifact")
+            elif idle_limit > 0 and calls_since_change >= idle_limit:
+                _stop("idle_tool_calls")
+
+        if stats["stop_reason"] == "completed":
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                _stop("session_timeout")
+            stats["returncode"] = proc.returncode or stats["returncode"]
+        if stats["stop_reason"] == "completed" and stats["returncode"] != 0:
+            stats["stop_reason"] = "cli_error"
+        if not stats["text"]:
+            stats["text"] = "\n".join(part for part in text_parts if part).strip()
+        for handle in (log_handle, stderr_sink):
+            if handle is not None and handle is not subprocess.DEVNULL:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+        return stats
+
+    @staticmethod
+    def _terminate_session(proc):
+        """结束整个进程组：Claude Code 起的子进程（Bash）也要一起收掉。"""
+        def _signal(sig):
+            try:
+                os.killpg(proc.pid, sig)
+            except (AttributeError, OSError):
+                try:
+                    proc.send_signal(sig)
+                except OSError:
+                    pass
+        _signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        _signal(signal.SIGKILL)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+    @staticmethod
+    def _claude_cli_env(profile: Optional[dict]) -> dict:
+        """把 profile 的端点 / 密钥 / 模型翻译成 Claude Code 读取的环境变量。
+
+        Claude Code 自己在 base_url 后面拼 /v1/messages，所以这里填的是不含
+        /v1 的根地址。profile 没填 base_url 时返回空字典，CLI 沿用登录态。
+        """
+        if not profile or not profile.get("base_url"):
+            return {}
+        env = {
+            "ANTHROPIC_BASE_URL": profile["base_url"],
+            "ANTHROPIC_MODEL": profile["model"],
+            "ANTHROPIC_SMALL_FAST_MODEL": profile["model"],
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": profile["model"],
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        }
+        key = profile.get("auth_token") or profile.get("api_key")
+        if key:
+            env["ANTHROPIC_AUTH_TOKEN"] = key
+        return env
 
     def _call_codex_cli(self, system: str, messages: list, profile: Optional[dict] = None) -> str:
         """Headless dispatch via the `codex` CLI, billed against a ChatGPT subscription.
@@ -1053,6 +1404,7 @@ class AgentDispatcher:
             ("Route Pivot Guidance", "route_hint"),
             ("Open Questions Awaiting Human", "open_human_questions"),
             ("Training Queue", "training_queue"),
+            ("Roadmap (your previous roadmap; revise it only when the evidence changed)", "previous_roadmap"),
         ):
             if context.get(key):
                 parts.append(f"## {label}\n{context[key]}\n")
@@ -1070,6 +1422,7 @@ class AgentDispatcher:
             ("Phase Gate", "phase_gate"),
             ("Progress Signal", "progress_signal"),
             ("Recent Experiments", "recent_experiments"),
+            ("Recent Result Contracts (real measured metrics)", "recent_result_contracts"),
             ("Dead Ends (do NOT retry these)", "dead_ends"),
             ("Durable Insights", "insights"),
         ):

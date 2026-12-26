@@ -11,6 +11,7 @@ import json
 import signal
 import argparse
 import logging
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -24,7 +25,8 @@ from .ledger import ExperimentLedger, detect_stagnation, check_phase_gate, first
 from .journal import ResearchJournal
 from .human import HumanQueue
 from .queue import TrainingQueue
-from . import alignment, brief, judge, safety, verdict
+from .planner import TaskPlanner, self_satisfying_check
+from . import alignment, brief, judge, safety, verdict, workspace_snapshot
 
 logger = logging.getLogger("autoresearcher")
 
@@ -115,6 +117,10 @@ class ResearchLoop:
             auth_token_env=agent_config.get("auth_token_env", ""),
             profiles=agent_config.get("profiles", {}) or {},
             tool_protocol=agent_config.get("tool_protocol", "auto"),
+            native_coder_tools=agent_config.get("claude_code_native_tools", False),
+            coder_workspace=str(self.workspace),
+            queue_max_items=(config.get("queue", {}) or {}).get("max_items", 20),
+            native_coder_limits=agent_config.get("claude_code_limits", {}) or {},
         )
         # 训练队列：leader 可以一次把独立实验全部挂进来，由 harness 按并发上限推进。
         self.queue = TrainingQueue(
@@ -141,6 +147,8 @@ class ResearchLoop:
         self._gates_cfg = dict(config.get("gates", {}) or {})
         self._verdict_cfg = config.get("verdict", {}) or {}
         self._idea_cfg = config.get("idea", {}) or {}
+        # 任务拆分：leader 的大任务先拆成几步，再逐步交给执行者。
+        self._planner_cfg = config.get("planner", {}) or {}
         self._gate_relative = None
         self._gate_op = ""
         self._apply_brief_overrides()
@@ -182,6 +190,7 @@ class ResearchLoop:
     def run(self):
         """Main entry point. Runs the THINK → EXECUTE → REFLECT loop."""
         logger.info(f"AutoResearcher starting | project={self.project_dir} | cycle={self.cycle_count}")
+        self._announce_throttle()
         self._prepare_idea()
         self._ensure_plan()
         self._write_idea_spec()
@@ -235,6 +244,7 @@ class ResearchLoop:
                     continue
 
                 # EXECUTE: Run the plan
+                self._remember_leader_analysis(think_result)
                 execute_result = self._execute(think_result)
 
                 if execute_result.get("experiment_launched"):
@@ -686,8 +696,10 @@ class ResearchLoop:
     def _execute(self, plan: dict) -> dict:
         """EXECUTE phase: implement and run the planned experiment(s).
 
-        如果 leader 一次给出多个互不依赖的实验（experiments 列表），coder 会为每个
-        实验写好脚本并调用 enqueue_experiment，随后由队列按并发上限顺序执行。
+        三层分工：leader 写出大任务 → planner 拆成几步 → 执行者每步一个会话、做完即停。
+        leader 直接提交的批量实验（experiments 列表）不拆分：coder 为每个实验写好脚本
+        并入队，随后由队列按并发上限执行。文件快照只在本地工作区有意义，所以拆分
+        执行仅用于 local 执行模式。
         """
         logger.info("EXECUTE phase starting...")
 
@@ -697,6 +709,12 @@ class ResearchLoop:
         if batch:
             task_description = self._batch_task_text(task_description, batch)
             logger.info(f"leader 提交批量实验 {len(batch)} 项，由 {agent_type} 准备并入队")
+        elif (
+            agent_type == "code"
+            and self._planner_cfg.get("enabled", True)
+            and str((self.config.get("execution", {}) or {}).get("mode", "local")) == "local"
+        ):
+            return self._execute_planned(plan)
 
         before = {item["id"] for item in self.queue.items()}
         result = self.dispatcher.dispatch_worker(
@@ -704,12 +722,194 @@ class ResearchLoop:
             task=task_description,
             tool_registry=self.tools,
         )
+        return self._collect_after_dispatch(result, before)
 
+    def _collect_after_dispatch(self, result: dict, before: set) -> dict:
+        """执行者结束后读取队列：有新入队的实验就推进队列并逐项裁决。"""
+        # 入队由 launch.py 子进程直接写 queue.json，内存里的队列需要重新读取。
+        self.queue.load()
         queued = [item for item in self.queue.items() if item["id"] not in before]
         if queued:
             logger.info(f"本轮入队 {len(queued)} 个实验，按队列执行")
             result.update(self._run_queue())
         return result
+
+    def _execute_planned(self, decision: dict) -> dict:
+        """拆分并逐步执行 leader 的任务，整轮记录写入 runs/_harness/<时间戳>_plan.json。"""
+        task = decision.get("task", "")
+        planner = TaskPlanner(
+            self.dispatcher,
+            role=str(self._planner_cfg.get("role", "planner")),
+            max_steps=int(self._planner_cfg.get("max_steps", 5)),
+        )
+        planned = planner.plan(task, decision.get("acceptance") or {})
+        if planned["degraded"]:
+            logger.warning("任务未能拆分，降级为单步执行")
+
+        harness_dir = self.workspace / "runs" / "_harness"
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        report = {
+            "cycle": self.cycle_count,
+            "timestamp": stamp,
+            "task": task,
+            "hypothesis": decision.get("hypothesis", ""),
+            "degraded": planned["degraded"],
+            "steps": [],
+        }
+        started_all = time.time()
+        done: dict = {}
+        for step in planned["steps"]:
+            record = self._run_plan_step(step, planned, harness_dir, stamp, done)
+            done[record["id"]] = record
+            report["steps"].append(record)
+            # 每步结束即落盘：中途重启也留下已经完成的部分。
+            self._write_plan_report(harness_dir, stamp, report)
+
+        counts = {status: sum(1 for r in report["steps"] if r["status"] == status)
+                  for status in ("done", "failed", "skipped")}
+        report["summary"] = counts
+        report["seconds"] = round(time.time() - started_all, 1)
+        report_path = self._write_plan_report(harness_dir, stamp, report)
+        logger.info(
+            f"分步执行结束：交付 {counts['done']} 步、失败 {counts['failed']} 步、"
+            f"跳过 {counts['skipped']} 步，用时 {report['seconds']}s，记录 {report_path}"
+        )
+
+        result = {
+            "agent": "code",
+            "response": "\n\n".join(
+                f"### Step {r['id']}: {r['title']} [{r['status']}]\n{r.get('reason') or ''}"
+                for r in report["steps"]
+            ),
+            "plan_summary": {
+                "path": report_path,
+                "degraded": planned["degraded"],
+                **counts,
+                "seconds": report["seconds"],
+            },
+        }
+        return self._collect_after_dispatch(result, {item["id"] for item in self.queue.items()})
+
+    def _run_plan_step(self, step: dict, planned: dict, harness_dir: Path,
+                       stamp: str, done: dict) -> dict:
+        """执行一步：没有产物时自动重试一次；依赖的步骤失败则跳过。"""
+        record = {
+            "id": step["id"],
+            "title": step["title"],
+            "file": step.get("file", ""),
+            "verify": step.get("verify", ""),
+            "depends_on": list(step.get("depends_on") or []),
+            "self_check": self_satisfying_check(step),
+            "status": "pending",
+            "reason": "",
+            "attempts": [],
+            "artifacts": [],
+            "log": "",
+            "seconds": 0.0,
+        }
+        if record["self_check"] == "warning":
+            record["reason"] = "验收命令只检查本步新建的文件是否存在，属于自证"
+            logger.warning(f"步骤 {step['id']} 自证告警：{record['reason']}（{step['verify']}）")
+
+        blocked = [dep for dep in record["depends_on"] if done.get(dep, {}).get("status") != "done"]
+        if blocked:
+            record["status"] = "skipped"
+            record["reason"] = f"依赖的步骤未完成：{', '.join(map(str, blocked))}"
+            logger.warning(f"步骤 {step['id']} 跳过：{record['reason']}")
+            return record
+
+        started = time.time()
+        total = len(planned["steps"])
+        for attempt in (1, 2):
+            before = workspace_snapshot.snapshot(self.workspace)
+            log_path = harness_dir / f"{stamp}_step{step['id']}_try{attempt}.jsonl"
+            result = self.dispatcher.dispatch_worker(
+                agent_type="code",
+                task=self._step_prompt(step, attempt, total),
+                tool_registry=self.tools,
+                stream_log=log_path,
+            )
+            changes = workspace_snapshot.diff(before, workspace_snapshot.snapshot(self.workspace))
+            record["seconds"] = round(time.time() - started, 1)
+            record["log"] = log_path.relative_to(self.workspace).as_posix()
+            record["attempts"].append({
+                "attempt": attempt,
+                "seconds": record["seconds"],
+                "changes": changes,
+                "coder_stats": result.get("coder_stats", {}),
+            })
+            if not workspace_snapshot.has_changes(changes):
+                logger.warning(
+                    f"步骤 {step['id']} 第 {attempt} 次尝试没有产生任何文件改动"
+                )
+                continue
+            record["artifacts"] = sorted(set(changes["added"]) | set(changes["modified"]))
+            break
+        else:
+            record["status"] = "failed"
+            record["reason"] = "两次尝试都没有产生文件改动"
+            return record
+
+        verify = record["verify"]
+        if not verify:
+            # 降级后的单步没有验收命令，交付只以文件变化为准。
+            record["status"] = "done"
+            return record
+        try:
+            self.tools._validate_command(verify)
+        except ValueError as exc:
+            record["status"] = "failed"
+            record["reason"] = f"验收命令被拦截：{exc}"
+            return record
+        outcome = self.execution_backend.run_command(
+            ["/bin/sh", "-c", verify],
+            timeout=int(self._planner_cfg.get("verify_timeout", 300)),
+        ) or {}
+        record["verify_result"] = {
+            "returncode": outcome.get("returncode"),
+            "output": (outcome.get("stdout") or outcome.get("error") or "")[-500:],
+        }
+        if outcome.get("returncode") == 0:
+            record["status"] = "done"
+        else:
+            record["status"] = "failed"
+            record["reason"] = f"验收命令未通过（退出码 {outcome.get('returncode')}）"
+            logger.warning(f"步骤 {step['id']} {record['reason']}")
+        return record
+
+    def _step_prompt(self, step: dict, attempt: int, total: int) -> str:
+        lines = [
+            f"## Step {step['id']} of {total}: {step['title']}",
+            f"Main file: {step.get('file') or '(the file the task names)'}",
+        ]
+        if step.get("verify"):
+            lines.append(f"Acceptance command (it must pass before you stop): {step['verify']}")
+        lines.append("Do ONLY this step, then stop.")
+        if attempt > 1:
+            lines.append(
+                "Your previous attempt ended without changing any file. Start by writing a "
+                "skeleton of the main file right now (imports, function signatures, a runnable "
+                "entry point), then fill in the details and run the acceptance command."
+            )
+        return "\n".join(lines)
+
+    def _write_plan_report(self, harness_dir: Path, stamp: str, report: dict) -> str:
+        try:
+            harness_dir.mkdir(parents=True, exist_ok=True)
+            path = harness_dir / f"{stamp}_plan.json"
+            path.write_text(json.dumps(report, ensure_ascii=False, indent=2))
+            return path.relative_to(self.workspace).as_posix()
+        except OSError as exc:
+            logger.warning(f"写入拆分记录失败：{exc}")
+            return ""
+
+    def _remember_leader_analysis(self, decision: dict):
+        """leader 的 analysis / roadmap 进入记忆与状态，下一轮能看到自己上一版的路线图。"""
+        analysis = str(decision.get("analysis") or "").strip()
+        roadmap = str(decision.get("roadmap") or "").strip()
+        if analysis:
+            self.memory.log_decision(f"分析：{analysis[:300]}")
+        self._update_state({"last_analysis": analysis, "last_roadmap": roadmap})
 
     def _batch_task_text(self, task: str, batch: list) -> str:
         lines = [
@@ -1225,6 +1425,12 @@ class ResearchLoop:
         queue_summary = self.queue.summary()
         if queue_summary:
             context["training_queue"] = queue_summary
+        previous_roadmap = str(self._load_state().get("last_roadmap") or "")
+        if previous_roadmap:
+            context["previous_roadmap"] = previous_roadmap
+        contracts = self._recent_result_contracts()
+        if contracts:
+            context["recent_result_contracts"] = contracts
         if self._idea_cfg.get("enabled", True):
             if self.brief.objective:
                 context["objective"] = self.brief.objective
@@ -1325,12 +1531,46 @@ class ResearchLoop:
                     self._no_progress_streak,
                     time.time(),
                     fail_threshold=self._safety_cfg.get("fail_threshold", 3),
-                    stale_state_hours=self._safety_cfg.get("stale_state_hours", 6),
+                    stale_state_hours=self._safety_cfg.get("stale_state_hours", 48),
                 )
                 if violations:
                     context["active_violations"] = "\n".join(f"- {v}" for v in violations)
             except Exception as exc:
                 logger.warning(f"violation scan failed: {exc}")
+
+    def _recent_result_contracts(self, limit: int = 3) -> str:
+        """最新几份已归档结果契约里的真实指标，每轮注入 leader 上下文。
+
+        只读 results/ 下已归档的契约（归档后工作区根目录的契约会被清空），
+        没有数值指标的文件跳过。
+        """
+        try:
+            names = self.execution_backend.list_files("results")
+        except Exception:
+            return ""
+        entries = []
+        for name in names:
+            match = re.search(r"cycle_(\d+)", name)
+            if match and name.endswith(".json"):
+                entries.append((int(match.group(1)), name))
+        lines = []
+        for cycle, name in sorted(entries)[-limit:]:
+            try:
+                payload = json.loads(self.execution_backend.read_file(f"results/{name}"))
+            except Exception:
+                continue
+            metrics = payload.get("metrics") if isinstance(payload, dict) else None
+            if not isinstance(metrics, dict) or not metrics:
+                continue
+            values = ", ".join(
+                f"{key}={value:.6g}" if isinstance(value, float) else f"{key}={value}"
+                for key, value in metrics.items()
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            )
+            status = payload.get("status")
+            note = "" if status == "ok" else f" [status={status}]"
+            lines.append(f"- Cycle {cycle} ({name}): {values}{note}")
+        return "\n".join(lines)
 
     @staticmethod
     def _format_stagnation(verdict: dict) -> str:
@@ -1419,10 +1659,8 @@ class ResearchLoop:
         timestamps = self._load_cycle_times()
         wait = safety.seconds_until_allowed(timestamps, now, self.max_cycles_per_hour)
         if wait > 0:
-            logger.warning(
-                f"Anti-burn: {self.max_cycles_per_hour} cycles/hour reached; "
-                f"throttling for {int(wait)}s"
-            )
+            for line in self._throttle_message(wait).splitlines():
+                logger.warning(line)
             elapsed = 0.0
             while elapsed < wait and self._running:
                 chunk = min(30.0, wait - elapsed)
@@ -1432,6 +1670,32 @@ class ResearchLoop:
         timestamps = safety.prune_timestamps(timestamps, now)
         timestamps.append(now)
         self._save_cycle_times(timestamps)
+
+    def _throttle_wait(self) -> float:
+        if not self.max_cycles_per_hour or self.max_cycles_per_hour <= 0:
+            return 0.0
+        return safety.seconds_until_allowed(
+            self._load_cycle_times(), time.time(), self.max_cycles_per_hour
+        )
+
+    def _announce_throttle(self):
+        """启动时如果处于限流窗口，先说明要等多久，避免被误认为卡死。"""
+        wait = self._throttle_wait()
+        if wait > 0:
+            for line in self._throttle_message(wait).splitlines():
+                logger.warning(line)
+
+    @staticmethod
+    def _throttle_message(wait: float) -> str:
+        minutes, seconds = divmod(int(wait) + 1, 60)
+        bar = "=" * 20
+        return "\n".join([
+            f"{bar} 限流等待（进程没有卡死） {bar}",
+            f"最近一小时内启动的轮数已达到 max_cycles_per_hour 上限，"
+            f"下一轮将在 {minutes} 分 {seconds} 秒后开始。",
+            "期间只做节流休眠，不调用模型。",
+            bar,
+        ])
 
     def _smart_cooldown(self):
         """Poll at short intervals instead of fixed long wait."""

@@ -2,7 +2,7 @@ import os
 import tempfile
 import types
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from core.agents import AgentDispatcher
 from core.loop import ResearchLoop
@@ -185,6 +185,10 @@ class ResearchLoopProviderConfigTests(unittest.TestCase):
             auth_token_env="",
             profiles={},
             tool_protocol="auto",
+            native_coder_tools=False,
+            coder_workspace=ANY,
+            queue_max_items=20,
+            native_coder_limits={},
         )
         backend.validate.assert_called_once_with()
 
