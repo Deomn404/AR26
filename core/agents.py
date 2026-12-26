@@ -1079,6 +1079,13 @@ rejected by a hook with an explanation; use a safer command instead.
 6. Deliver, then stop: once the step's file exists and its acceptance command passes,
    write your final report and end the session. Do not explore further, do not refactor,
    do not start anything the task did not ask for.
+7. When you add or change a model or architecture file, leave a structure note at
+   `docs/structure/<module>.md` with six sections: purpose, inputs, outputs, key tensors
+   and their shapes, config switches, and how to verify it. The harness reports a missing
+   note back to the Leader, which will ask for it next cycle.
+
+Several sessions may run at the same time on different steps. Touch only the files your
+step names; do not reformat, move or delete anything else.
 
 The harness watches the workspace, not your words: delivery is judged by real file changes.
 It ends the session after {limits.get('idle_tool_calls', 40)} tool calls in a row that change
@@ -1402,6 +1409,7 @@ or after {limits.get('max_session_minutes', 30)} minutes.
             ("Research Plan", "plan"),
             ("IDEA Spec (workspace file)", "idea_spec"),
             ("Route Pivot Guidance", "route_hint"),
+            ("Structure Docs Pending (write these first next cycle)", "pending_structure_docs"),
             ("Open Questions Awaiting Human", "open_human_questions"),
             ("Training Queue", "training_queue"),
             ("Roadmap (your previous roadmap; revise it only when the evidence changed)", "previous_roadmap"),

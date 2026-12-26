@@ -108,7 +108,17 @@ agent:
 planner:                  # code 任务先拆成几步再执行
   enabled: true
   max_steps: 5            # 每步一个主文件 + 一条验收命令；拆不好则降级为单步
+  max_files_per_step: 2   # 每步最多声明几个文件；碰同一个文件的两步强制串行
+  max_parallel: 4         # 一批内最多同时跑几个执行会话
   role: "planner"         # 用 agent.profiles.planner 指定便宜模型；不配则用全局模型
+
+structure_doc:            # 改了代码就要求留下结构文档（缺失只告警，不阻断）
+  enabled: true
+  pattern: "docs/structure/{module}.md"
+
+gpu:
+  auto_detect: true
+  available: null         # null = 自动探测；false = 无 GPU 环境，GPU 步骤永不推迟
 
 idea:
   source_file: ""          # IDEA 文档路径（相对项目）；空 = PROJECT_BRIEF.md
@@ -162,19 +172,43 @@ code 任务不再交给执行者一口气做完，而是：
 | 层 | 用谁 | 做什么 |
 |---|---|---|
 | 方向 | leader | 给出 `analysis`（带指标名 + 数值 + Δ）、`roadmap`（标出【本轮】）和一个带验收四要素的任务 |
-| 拆分 | planner（便宜模型） | 把任务拆成不超过 `planner.max_steps` 步，每步一个主文件、一条验收命令 |
-| 执行 | Claude Code | 每步一个会话，做完立刻停 |
+| 拆分 | planner（便宜模型） | 把任务拆成不超过 `planner.max_steps` 步，每步最多两个文件、一条验收命令，标注依赖、产物和是否需要 GPU |
+| 执行 | Claude Code | 每步一个会话，做完立刻停；互不冲突的步并发 |
 
-拆分结果由代码校验，不依赖模型自觉：步数上限、路径禁止绝对路径和 `..`、每步必须有
-验收命令；不合格时重新拆分一次，仍不合格降级为单步执行。leader 直接提交的批量实验
-（`experiments`）不拆分。
+拆分结果由代码校验，不依赖模型自觉：步数上限、每步文件数上限、路径禁止绝对路径和
+`..`、每步必须有验收命令；不合格时重新拆分一次，仍不合格降级为单步执行。喂给
+planner 的仓库视图是 `REPO_MAP.md` 加顶层目录（`planner.repo_view_budget` 字符预算，
+内容不变时复用缓存）。leader 直接提交的批量实验（`experiments`）不拆分。
 
-执行规则（`core/loop.py`）：
+排期与并发（`core/loop.py`）：
 
-- **逐步串行**，某步没有产生任何文件改动时自动重试一次，重试时提示「先写骨架」；
-- 依赖某一步的后续步骤，在该步失败时跳过；
-- 整轮写入 `workspace/runs/_harness/<时间戳>_plan.json`：每步的状态、耗时、日志、
-  产物、验收输出，以及自证告警。
+- 先按 `depends_on` 分层，层内再按「声明文件 + 产物」切批：两步碰同一个文件就串行，
+  依赖成环时退化为顺序执行；
+- 每批用线程池并发，上限 `planner.max_parallel`，日志会打印
+  `planner 排期：第1批[1,2] | 第2批[3]，并发上限 4`；
+- 某步没有产生本步声明的文件改动时自动重试一次，重试提示「先写骨架」；
+- 依赖的步骤失败则跳过；整轮写入 `workspace/runs/_harness/<时间戳>_plan.json`，
+  记录每批排期、每步状态、耗时、日志、产物、验收输出和自证告警；
+- 不起训练的轮次也会读各步产出的结果契约，把数值指标写进台账。
+
+**GPU 步骤的三种状态**（跑 / 等 / 推迟）。某步启动训练时，planner 会标记它需要 GPU：
+
+- GPU 忙（队列有训练在跑，或本轮已拉起过训练）时，同批内的非 GPU 步骤先跑，GPU 步骤
+  各自单独成批，绝不同批混跑；
+- 起不来的 GPU 步骤记为 `deferred_gpu_busy`，不算失败；依赖它的步骤一起推迟；
+- 本轮若 GPU 空出，按原序补跑一次；仍未跑的在 `deferred_steps` 里交还 leader。
+
+**无 GPU 的机器不需要改配置**：框架探测不到 GPU 时（或显式设置 `gpu.available: false`），
+GPU 步骤按普通步骤执行，永不推迟，也不会因为等不到 GPU 而空转。有 GPU 的机器沿用上面
+的三态逻辑，二者共用同一份代码。
+
+**同一轮多个训练**：`merged["experiments"]` 累积本轮拉起的每个
+`{pid, log_file, result_file}`，主循环逐个监控、逐个裁决，结果契约归档为
+`results/cycle_<n>_<pid>.json`，指标合并进 `final_metrics` 再进台账。
+
+**结构文档**：某步改了代码文件却没有同时留下 `docs/structure/<模块>.md`，框架会在执行
+记录里标记并写进 state，下一轮以「Structure Docs Pending」注入 leader 上下文要求先补。
+命中不阻断该步，只影响交付质量评价。模板在 `structure_doc.pattern` 配置。
 
 Claude Code 会话（`core/agents.py`）以事件流读取，框架按**工作区真实文件变化**判断
 交付，不看模型自述，并强制停止三种空转：
@@ -184,6 +218,9 @@ Claude Code 会话（`core/agents.py`）以事件流读取，框架按**工作�
 | 连续多次工具调用零改动 | 40 次 | `agent.claude_code_limits.idle_tool_calls` |
 | 开始后一直没有首个产物 | 8 分钟 | `agent.claude_code_limits.first_artifact_minutes` |
 | 单个会话时长上限 | 30 分钟 | `agent.claude_code_limits.max_session_minutes` |
+
+会话日志在锁内用 `touch(exist_ok=False)` 原子占位，同名时自动加序号，并发会话不会
+共用同一个日志文件。
 
 工具纪律写进了会话规则，并由 Bash 前置钩子在代码层拦截：禁止从根目录做全仓递归搜索
 （`grep -rn .`），禁止用 `cat` 整份读取长文件（超过 300 行须改用 Read 带行数范围）。
@@ -217,8 +254,10 @@ Claude Code 事件流的字段以本仓库测试里的样例为准，接入真�
 - 新增 LLM 裁决层与 `result.json` 契约、连续无效硬停；
 - 新增人类决策队列；
 - Agent 工具调用改为 SDK 原生 function calling（CLI provider 保留文本协议）；
-- 新增三层分工（leader / planner / Claude Code 逐步执行）、工作区快照交付判定与
-  会话强制停止机制。
+- 新增三层分工（leader / planner / Claude Code 逐步执行）：按依赖与文件占用排期、
+  批内并发、GPU 步骤「跑 / 等 / 推迟」三态、无 GPU 机器自动降级；
+- 同一轮多个训练逐个监控、逐个裁决，结果契约按 pid 归档；
+- 工作区快照交付判定、会话强制停止、结构文档缺失回写 leader。
 
 ## 测试
 

@@ -115,9 +115,17 @@ step per session. A decision is only usable when it contains all three parts:
    evidence changed.
 3. `task` plus `acceptance` — one self-contained task. Put them in `acceptance`:
    - `inputs`: the files the coder must read first
-   - `files`: the files to create or change, one main file per planned step
+   - `files`: the files to create or change, at most two per step
    - `verify`: a copy-pasteable shell command that passes when the task is done
    - `outputs`: the artifact paths the task must produce
+   - `expected_artifacts`: extra files that must exist afterwards. When the task adds or
+     changes a model / architecture file, list `docs/structure/<module>.md` here; the
+     harness checks it and reports a missing note back to you.
+
+The planner splits your task into parallel steps. Two steps that touch the same file run
+one after another, so listing files accurately is what lets independent work overlap. A
+step that starts a training run is marked as needing the GPU and runs alone; while the GPU
+is busy it is deferred (not failed) and handed back to you next cycle.
 
 ### Locate precisely
 
@@ -143,7 +151,8 @@ Always respond with a JSON block:
   "analysis": "3-8 lines, each with metric name + value + delta",
   "roadmap": "3-5 steps to the stage gates, with 【本轮】 on the current one",
   "task": "Detailed task description for the worker agent",
-  "acceptance": {"inputs": ["..."], "files": ["..."], "verify": "...", "outputs": ["..."]},
+  "acceptance": {"inputs": ["..."], "files": ["..."], "verify": "...", "outputs": ["..."],
+                 "expected_artifacts": ["docs/structure/<module>.md"]},
   "hypothesis": "What we expect to learn",
   "success_criteria": "How we'll know it worked",
   "pivot_reason": "Only when switching route: why the previous route is blocked",

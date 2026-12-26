@@ -45,8 +45,16 @@ idea:
 planner:
   enabled: true                   # code 任务先拆成几步再执行；leader 的批量实验（experiments）不拆
   max_steps: 5                    # 每个任务最多拆成几步；超过则要求重新拆分，仍不合格降级为单步
+  max_files_per_step: 2           # 每步最多声明几个文件；碰同一个文件的两步强制串行
+  max_parallel: 4                 # 一批内最多同时跑几个执行会话
   role: "planner"                 # 拆分用哪个 profile（建议配便宜的模型）；未配置时回落 default
+  repo_view_budget: 6000          # 喂给 planner 的仓库视图（REPO_MAP.md + 顶层目录）字符预算
   verify_timeout: 300             # 每步验收命令的超时（秒）
+
+# --- 结构文档：改了代码就要求留下 docs/structure/<模块>.md ---
+structure_doc:
+  enabled: true
+  pattern: "docs/structure/{module}.md"
 
 human:
   enabled: true                   # 高置信度需人类拍板的问题写入 workspace/HUMAN_QUESTIONS.md，
@@ -162,7 +170,7 @@ agent:
   max_steps_per_cycle: 3          # Max worker dispatches per cycle
   cooldown_interval: 300          # Smart cooldown polling interval (seconds)
   no_progress_fallback_threshold: 3  # Back off after repeated no-progress cycles on the same plan
-  max_cycles_per_hour: 0          # Proactive anti-burn cap (0 = disabled): sleeps so the agent never exceeds this many cycles/hour
+  max_cycles_per_hour: 5          # Proactive anti-burn cap (0 = disabled): sleeps so the agent never exceeds this many cycles/hour
 
 # --- v2 autonomy (all additive & advisory; they enrich the THINK context) ---
 
@@ -218,6 +226,8 @@ memory:
 
 gpu:
   auto_detect: true               # Auto-detect available GPUs
+  available: null                 # 手动声明本机有没有 GPU：null = 自动探测；
+                                  # false = 无 GPU 环境，GPU 步骤照常执行、永不推迟
   reserve_last: true              # Reserve last GPU for keep-alive
 
 monitor:

@@ -12,6 +12,8 @@ import signal
 import argparse
 import logging
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
 
@@ -25,10 +27,13 @@ from .ledger import ExperimentLedger, detect_stagnation, check_phase_gate, first
 from .journal import ResearchJournal
 from .human import HumanQueue
 from .queue import TrainingQueue
-from .planner import TaskPlanner, self_satisfying_check
+from .planner import CODE_SUFFIXES, TaskPlanner, self_satisfying_check
 from . import alignment, brief, judge, safety, verdict, workspace_snapshot
 
 logger = logging.getLogger("autoresearcher")
+
+# 并发步骤的日志文件先原子占位再写，避免同秒启动的会话抢到同一个文件名。
+_LOG_NAME_LOCK = threading.Lock()
 
 # 这些是 harness 自己生成的 workspace 文档，不能被当作 IDEA 原始文档。
 _GENERATED_WORKSPACE_DOCS = {
@@ -248,61 +253,8 @@ class ResearchLoop:
                 execute_result = self._execute(think_result)
 
                 if execute_result.get("experiment_launched"):
-                    self._update_state(
-                        {
-                            "cycle": self.cycle_count,
-                            "status": "running",
-                            "pid": execute_result.get("pid"),
-                            "log_file": execute_result.get("log_file", ""),
-                            "started_at": time.time(),
-                            "updated_at": time.time(),
-                        }
-                    )
-                    # Monitor experiment (zero LLM cost)
-                    monitor_result = self._monitor_experiment(execute_result)
-                    experiment_status = monitor_result.get("status", "completed")
-                    execute_result["training_logs"] = monitor_result.get("log_tail", "")
-                    execute_result["final_metrics"] = monitor_result.get("metrics", {})
-                    execute_result["experiment_status"] = experiment_status
-                    execute_result["terminal_state"] = monitor_result.get("terminal_state", "")
-                    self._update_state(
-                        {
-                            "status": experiment_status,
-                            "pid": execute_result.get("pid"),
-                            "log_file": execute_result.get("log_file", ""),
-                            "updated_at": time.time(),
-                            "terminal_state": monitor_result.get("terminal_state", ""),
-                            "last_training_logs": monitor_result.get("log_tail", ""),
-                            "last_metrics": monitor_result.get("metrics", {}),
-                            "elapsed_hours": monitor_result.get("elapsed_hours"),
-                        }
-                    )
-
-                    # 裁决：这一轮算赢 / 输 / 噪声 / 无效 / 出错。
-                    # 结果写回 execute_result，REFLECT 与 ledger 都看同一份：
-                    # 裁决来自 LLM（core.judge），不是 leader 的自由叙事。
-                    verdict_info = self._judge_experiment()
-                    if verdict_info:
-                        execute_result["verdict"] = verdict_info
-                        metric_key = self._ledger_cfg.get("metric_key", "")
-                        # 契约里的数值优先于日志正则抓到的数值；同时把 result.json
-                        # 里的所有数值指标都并入，多指标实验才能完整进 ledger。
-                        merged = dict(execute_result.get("final_metrics") or {})
-                        merged.update(verdict_info.get("metrics") or {})
-                        if metric_key and verdict_info.get("metric") is not None:
-                            merged[metric_key] = verdict_info["metric"]
-                        execute_result["final_metrics"] = merged
-                        logger.info(
-                            f"裁决 {verdict_info.get('verdict')}：{verdict_info.get('reason')}"
-                        )
-                        self._update_state({
-                            "last_verdict": verdict_info.get("verdict", ""),
-                            "last_verdict_reason": verdict_info.get("reason", ""),
-                            "last_gate_met": verdict_info.get("gate_met"),
-                            "last_gate_reason": verdict_info.get("gate_reason", ""),
-                            "verdict_source": verdict_info.get("source", "mechanical"),
-                        })
-                        self._track_invalid(verdict_info)
+                    # 同一轮可能拉起多个训练：逐个监控、逐个裁决，指标合并。
+                    self._monitor_and_judge(execute_result)
 
                 # REFLECT: Evaluate and update
                 reflect_result = self._reflect(execute_result)
@@ -702,6 +654,7 @@ class ResearchLoop:
         执行仅用于 local 执行模式。
         """
         logger.info("EXECUTE phase starting...")
+        self._cycle_launched_training = False
 
         agent_type = plan.get("agent", "code")
         batch = [item for item in (plan.get("experiments") or []) if isinstance(item, dict)]
@@ -731,16 +684,171 @@ class ResearchLoop:
         queued = [item for item in self.queue.items() if item["id"] not in before]
         if queued:
             logger.info(f"本轮入队 {len(queued)} 个实验，按队列执行")
+            self._cycle_launched_training = True
             result.update(self._run_queue())
         return result
 
+    def _planner_parallel(self) -> int:
+        return max(1, int(self._planner_cfg.get("max_parallel", 4) or 1))
+
+    def _gpu_available(self) -> bool:
+        """本机是否真的有 GPU。探测不到时按无 GPU 处理：GPU 步骤照常跑，永不推迟。"""
+        cfg = self.config.get("gpu") or {}
+        if cfg.get("available") is not None:
+            return bool(cfg["available"])
+        try:
+            status = self.execution_backend.get_gpu_status() or {}
+        except Exception:
+            return False
+        if isinstance(status.get("gpus"), list):
+            return bool(status["gpus"])
+        return status.get("utilization") not in (None, "", "N/A")
+
+    def _gpu_busy(self) -> bool:
+        """队列里有训练在跑，或本轮已经拉起过训练，都算 GPU 忙。"""
+        if not self._gpu_available():
+            return False
+        if self.queue.running():
+            return True
+        return bool(getattr(self, "_cycle_launched_training", False))
+
+    def _plan_layers(self, steps: list, gpu_busy: bool = False) -> list:
+        """按 depends_on 分层，层内再按文件占用切批；GPU 忙时 GPU 步骤单独成批。"""
+        by_id = {step["id"]: step for step in steps}
+        placed, remaining, layers = set(), [step["id"] for step in steps], []
+        while remaining:
+            ready = [
+                sid for sid in remaining
+                if all(dep in placed for dep in (by_id[sid].get("depends_on") or []))
+            ]
+            if not ready:
+                # 循环依赖：退化为顺序执行，保证一定能跑完。
+                logger.warning("步骤依赖存在循环，退化为顺序执行")
+                layers.extend([[by_id[sid]] for sid in remaining])
+                break
+            layers.append([by_id[sid] for sid in ready])
+            placed.update(ready)
+            remaining = [sid for sid in remaining if sid not in placed]
+
+        batches = []
+        for layer in layers:
+            pending = list(layer)
+            while pending:
+                batch, used, rest = [], set(), []
+                for step in pending:
+                    occupied = {
+                        path for path in (
+                            list(step.get("files") or []) + [step.get("artifact") or ""]
+                        ) if path
+                    }
+                    if occupied & used:
+                        rest.append(step)  # 碰同一个文件，必须串行
+                        continue
+                    batch.append(step)
+                    used |= occupied
+                batches.append(batch)
+                pending = rest
+
+        if gpu_busy:
+            batches = self._split_gpu_batches(batches)
+        return batches
+
+    @staticmethod
+    def _split_gpu_batches(batches: list) -> list:
+        """GPU 忙时：同批内非 GPU 步骤前置，GPU 步骤各自单独一批，绝不混跑。
+
+        层次顺序必须保留：依赖 GPU 步骤的非 GPU 步骤仍然排在其后。
+        """
+        ordered = []
+        for batch in batches:
+            plain = [step for step in batch if not step.get("gpu")]
+            if plain:
+                ordered.append(plain)
+            ordered.extend([step] for step in batch if step.get("gpu"))
+        return ordered
+
+    def _log_schedule(self, batches: list):
+        layout = " | ".join(
+            f"第{index}批{[step['id'] for step in batch]}"
+            for index, batch in enumerate(batches, 1)
+        )
+        logger.info(f"planner 排期：{layout}，并发上限 {self._planner_parallel()}")
+
+    def _run_steps(self, batches: list, planned: dict, harness_dir: Path,
+                   stamp: str, report: dict) -> dict:
+        """按批并发执行；批内并发受 planner.max_parallel 限制。"""
+        limit = self._planner_parallel()
+        total = len(planned["steps"])
+        records = {}
+        for index, batch in enumerate(batches, 1):
+            logger.info(f"第 {index} 批开始：{[step['id'] for step in batch]}")
+            if len(batch) == 1:
+                record = self._run_plan_step(
+                    batch[0], planned, harness_dir, stamp, dict(records), total
+                )
+                records[record["id"]] = record
+            else:
+                with ThreadPoolExecutor(max_workers=min(limit, len(batch))) as pool:
+                    futures = {
+                        pool.submit(
+                            self._run_plan_step, step, planned, harness_dir, stamp,
+                            dict(records), total, True,
+                        ): step
+                        for step in batch
+                    }
+                    for future in as_completed(futures):
+                        step = futures[future]
+                        try:
+                            record = future.result()
+                        except Exception as exc:
+                            record = self._step_record(step)
+                            record["status"] = "failed"
+                            record["reason"] = f"步骤执行异常：{exc}"
+                            logger.error(f"步骤 {step['id']} 执行异常：{exc}")
+                        records[record["id"]] = record
+            self._sync_report(report, planned, records, harness_dir, stamp)
+        return records
+
+    def _step_record(self, step: dict) -> dict:
+        return {
+            "id": step["id"],
+            "title": step["title"],
+            "action": step.get("action", ""),
+            "files": list(step.get("files") or []),
+            "artifact": step.get("artifact", ""),
+            "verify": step.get("verify", ""),
+            "gpu": bool(step.get("gpu")),
+            "depends_on": list(step.get("depends_on") or []),
+            "self_check": self_satisfying_check(step),
+            "status": "pending",
+            "reason": "",
+            "attempts": [],
+            "artifacts": [],
+            "log": "",
+            "log_stem": "",
+            "structure_doc_missing": "",
+            "seconds": 0.0,
+        }
+
+    def _sync_report(self, report: dict, planned: dict, records: dict,
+                     harness_dir: Path, stamp: str):
+        """按计划顺序把每步当前状态写进报告并落盘（每批结束写一次）。"""
+        report["steps"] = [
+            records.get(step["id"]) or {**self._step_record(step), "status": "pending"}
+            for step in planned["steps"]
+        ]
+        self._write_plan_report(harness_dir, stamp, report)
+
     def _execute_planned(self, decision: dict) -> dict:
-        """拆分并逐步执行 leader 的任务，整轮记录写入 runs/_harness/<时间戳>_plan.json。"""
+        """拆分 leader 的任务并按依赖 / 文件占用排期执行，整轮记录写入 runs/_harness/。"""
         task = decision.get("task", "")
         planner = TaskPlanner(
             self.dispatcher,
             role=str(self._planner_cfg.get("role", "planner")),
             max_steps=int(self._planner_cfg.get("max_steps", 5)),
+            max_files=int(self._planner_cfg.get("max_files_per_step", 2)),
+            workspace=self.workspace,
+            repo_budget=int(self._planner_cfg.get("repo_view_budget", 6000)),
         )
         planned = planner.plan(task, decision.get("acceptance") or {})
         if planned["degraded"]:
@@ -754,101 +862,234 @@ class ResearchLoop:
             "task": task,
             "hypothesis": decision.get("hypothesis", ""),
             "degraded": planned["degraded"],
+            "gpu_available": self._gpu_available(),
+            "batches": [],
             "steps": [],
         }
         started_all = time.time()
-        done: dict = {}
-        for step in planned["steps"]:
-            record = self._run_plan_step(step, planned, harness_dir, stamp, done)
-            done[record["id"]] = record
-            report["steps"].append(record)
-            # 每步结束即落盘：中途重启也留下已经完成的部分。
-            self._write_plan_report(harness_dir, stamp, report)
+        batches = self._plan_layers(planned["steps"], gpu_busy=self._gpu_busy())
+        report["batches"] = [[step["id"] for step in batch] for batch in batches]
+        self._log_schedule(batches)
+        records = self._run_steps(batches, planned, harness_dir, stamp, report)
 
-        counts = {status: sum(1 for r in report["steps"] if r["status"] == status)
-                  for status in ("done", "failed", "skipped")}
+        # 本轮 GPU 若已空出，按原序把推迟的步骤补跑一次。
+        deferred = [
+            step for step in planned["steps"]
+            if records.get(step["id"], {}).get("status") == "deferred_gpu_busy"
+        ]
+        if deferred and not self._gpu_busy():
+            logger.info(f"GPU 已空出，按原序补跑 {len(deferred)} 个推迟的步骤")
+            for step in deferred:
+                if self._gpu_busy():
+                    break
+                record = self._run_plan_step(
+                    step, planned, harness_dir, stamp, dict(records),
+                    len(planned["steps"]),
+                )
+                records[record["id"]] = record
+            self._sync_report(report, planned, records, harness_dir, stamp)
+
+        counts = {
+            status: sum(1 for record in records.values() if record["status"] == status)
+            for status in ("done", "failed", "skipped", "deferred_gpu_busy")
+        }
         report["summary"] = counts
         report["seconds"] = round(time.time() - started_all, 1)
+        report["deferred_steps"] = [
+            {"id": record["id"], "title": record["title"], "reason": record["reason"]}
+            for record in records.values() if record["status"] == "deferred_gpu_busy"
+        ]
         report_path = self._write_plan_report(harness_dir, stamp, report)
+
+        missing_docs = [
+            record["structure_doc_missing"] for record in records.values()
+            if record.get("structure_doc_missing")
+        ]
+        if missing_docs:
+            self._update_state({"pending_structure_docs": missing_docs})
         logger.info(
             f"分步执行结束：交付 {counts['done']} 步、失败 {counts['failed']} 步、"
-            f"跳过 {counts['skipped']} 步，用时 {report['seconds']}s，记录 {report_path}"
+            f"跳过 {counts['skipped']} 步、推迟 {counts['deferred_gpu_busy']} 步，"
+            f"用时 {report['seconds']}s，记录 {report_path}"
         )
 
         result = {
             "agent": "code",
             "response": "\n\n".join(
-                f"### Step {r['id']}: {r['title']} [{r['status']}]\n{r.get('reason') or ''}"
-                for r in report["steps"]
+                f"### Step {record['id']}: {record['title']} [{record['status']}]\n"
+                f"{record.get('reason') or ''}"
+                for record in report["steps"]
             ),
             "plan_summary": {
                 "path": report_path,
                 "degraded": planned["degraded"],
+                "batches": report["batches"],
                 **counts,
                 "seconds": report["seconds"],
             },
+            "deferred_steps": report["deferred_steps"],
         }
-        return self._collect_after_dispatch(result, {item["id"] for item in self.queue.items()})
+        # 不起训练的轮次也要把各步产出的结果契约读出来，指标不能因此丢失。
+        step_metrics = self._collect_step_metrics(report["steps"])
+        if step_metrics["metrics"]:
+            result["final_metrics"] = step_metrics["metrics"]
+            result["metric_sources"] = step_metrics["sources"]
+            logger.info(
+                f"从步骤产物里读到指标：{step_metrics['metrics']}"
+                f"（{', '.join(step_metrics['sources'])}）"
+            )
+        return self._collect_after_dispatch(
+            result, {item["id"] for item in self.queue.items()}
+        )
+
+    def _collect_step_metrics(self, steps: list) -> dict:
+        """读各步产出的结果契约，汇总数值指标（不启动训练的轮次也记台账）。"""
+        metrics, sources = {}, []
+        for record in steps:
+            for path in record.get("artifacts") or []:
+                if Path(path).name != self._result_file:
+                    continue
+                try:
+                    payload = json.loads(self.execution_backend.read_file(path))
+                except Exception:
+                    continue
+                values = (payload or {}).get("metrics")
+                if not isinstance(values, dict):
+                    continue
+                for key, value in values.items():
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        metrics.setdefault(str(key), value)
+                sources.append(path)
+        return {"metrics": metrics, "sources": sources}
+
+    @staticmethod
+    def _owned_changes(step: dict, changes: dict) -> dict:
+        """并发批里只认本步声明文件的改动，避免把别的步骤的改动算到自己头上。"""
+        declared = [
+            path for path in (list(step.get("files") or []) + [step.get("artifact") or ""])
+            if path
+        ]
+        if not declared:
+            return changes
+
+        def owned(path: str) -> bool:
+            return any(
+                path == item or path.startswith(item.rstrip("/") + "/")
+                for item in declared
+            )
+
+        return {
+            key: [path for path in changes.get(key) or [] if owned(path)]
+            for key in ("added", "modified", "removed")
+        }
+
+    def _reserve_log_path(self, harness_dir: Path, stem: str) -> Path:
+        """锁内 touch(exist_ok=False) 原子占位，同名时加序号，绝不共用日志文件。"""
+        harness_dir.mkdir(parents=True, exist_ok=True)
+        with _LOG_NAME_LOCK:
+            candidate = harness_dir / f"{stem}.jsonl"
+            suffix = 2
+            while True:
+                try:
+                    candidate.touch(exist_ok=False)
+                    return candidate
+                except FileExistsError:
+                    candidate = harness_dir / f"{stem}_{suffix}.jsonl"
+                    suffix += 1
+
+    def _structure_doc_missing(self, record: dict) -> str:
+        """改了代码文件却没留下结构文档时返回涉及的文件，交回 leader 下一轮先补。"""
+        cfg = self.config.get("structure_doc") or {}
+        if not cfg.get("enabled", True):
+            return ""
+        pattern = str(cfg.get("pattern") or "docs/structure/{module}.md")
+        doc_dir = pattern.split("{")[0].rstrip("/")
+        changed = list(record.get("artifacts") or [])
+        code_files = [path for path in changed if path.endswith(CODE_SUFFIXES)]
+        if not code_files:
+            return ""
+        if any(path == doc_dir or path.startswith(doc_dir + "/") for path in changed):
+            return ""
+        return "、".join(code_files)
 
     def _run_plan_step(self, step: dict, planned: dict, harness_dir: Path,
-                       stamp: str, done: dict) -> dict:
-        """执行一步：没有产物时自动重试一次；依赖的步骤失败则跳过。"""
-        record = {
-            "id": step["id"],
-            "title": step["title"],
-            "file": step.get("file", ""),
-            "verify": step.get("verify", ""),
-            "depends_on": list(step.get("depends_on") or []),
-            "self_check": self_satisfying_check(step),
-            "status": "pending",
-            "reason": "",
-            "attempts": [],
-            "artifacts": [],
-            "log": "",
-            "seconds": 0.0,
-        }
+                       stamp: str, done: dict, total: int,
+                       parallel: bool = False) -> dict:
+        """执行一步：GPU 忙则推迟；没有产物时自动重试一次；依赖失败则跳过。"""
+        record = self._step_record(step)
         if record["self_check"] == "warning":
             record["reason"] = "验收命令只检查本步新建的文件是否存在，属于自证"
-            logger.warning(f"步骤 {step['id']} 自证告警：{record['reason']}（{step['verify']}）")
+            logger.warning(f"步骤 {step['id']} 自证告警：{record['reason']}（{record['verify']}）")
 
-        blocked = [dep for dep in record["depends_on"] if done.get(dep, {}).get("status") != "done"]
+        blocked = [
+            dep for dep in record["depends_on"]
+            if done.get(dep, {}).get("status") != "done"
+        ]
         if blocked:
-            record["status"] = "skipped"
-            record["reason"] = f"依赖的步骤未完成：{', '.join(map(str, blocked))}"
-            logger.warning(f"步骤 {step['id']} 跳过：{record['reason']}")
+            deferred_deps = [
+                dep for dep in blocked
+                if done.get(dep, {}).get("status") == "deferred_gpu_busy"
+            ]
+            if deferred_deps and len(deferred_deps) == len(blocked):
+                record["status"] = "deferred_gpu_busy"
+                record["reason"] = (
+                    f"依赖的 GPU 步骤本轮推迟：{', '.join(map(str, deferred_deps))}"
+                )
+                logger.info(f"步骤 {step['id']} 跟随依赖一起推迟")
+            else:
+                record["status"] = "skipped"
+                record["reason"] = f"依赖的步骤未完成：{', '.join(map(str, blocked))}"
+                logger.warning(f"步骤 {step['id']} 跳过：{record['reason']}")
+            return record
+
+        if record["gpu"] and self._gpu_busy():
+            record["status"] = "deferred_gpu_busy"
+            record["reason"] = "GPU 忙（队列有训练或本轮已拉起训练），本轮推迟"
+            logger.info(f"步骤 {step['id']} 是 GPU 步骤，推迟到 GPU 空出后")
             return record
 
         started = time.time()
-        total = len(planned["steps"])
         for attempt in (1, 2):
             before = workspace_snapshot.snapshot(self.workspace)
-            log_path = harness_dir / f"{stamp}_step{step['id']}_try{attempt}.jsonl"
+            log_path = self._reserve_log_path(
+                harness_dir, f"{stamp}_step{step['id']}_try{attempt}"
+            )
             result = self.dispatcher.dispatch_worker(
                 agent_type="code",
                 task=self._step_prompt(step, attempt, total),
                 tool_registry=self.tools,
                 stream_log=log_path,
             )
-            changes = workspace_snapshot.diff(before, workspace_snapshot.snapshot(self.workspace))
+            changes = workspace_snapshot.diff(
+                before, workspace_snapshot.snapshot(self.workspace)
+            )
+            own = self._owned_changes(step, changes) if parallel else changes
             record["seconds"] = round(time.time() - started, 1)
             record["log"] = log_path.relative_to(self.workspace).as_posix()
+            record["log_stem"] = log_path.stem
             record["attempts"].append({
                 "attempt": attempt,
                 "seconds": record["seconds"],
-                "changes": changes,
+                "changes": own,
                 "coder_stats": result.get("coder_stats", {}),
             })
-            if not workspace_snapshot.has_changes(changes):
-                logger.warning(
-                    f"步骤 {step['id']} 第 {attempt} 次尝试没有产生任何文件改动"
-                )
+            if not workspace_snapshot.has_changes(own):
+                logger.warning(f"步骤 {step['id']} 第 {attempt} 次尝试没有产生本步的文件改动")
                 continue
-            record["artifacts"] = sorted(set(changes["added"]) | set(changes["modified"]))
+            record["artifacts"] = sorted(set(own["added"]) | set(own["modified"]))
             break
         else:
             record["status"] = "failed"
             record["reason"] = "两次尝试都没有产生文件改动"
             return record
+
+        missing_doc = self._structure_doc_missing(record)
+        if missing_doc:
+            record["structure_doc_missing"] = missing_doc
+            logger.warning(
+                f"步骤 {step['id']} 改了代码但没有结构文档：{missing_doc}，"
+                "已交回 leader 下一轮先补"
+            )
 
         verify = record["verify"]
         if not verify:
@@ -878,10 +1119,14 @@ class ResearchLoop:
         return record
 
     def _step_prompt(self, step: dict, attempt: int, total: int) -> str:
-        lines = [
-            f"## Step {step['id']} of {total}: {step['title']}",
-            f"Main file: {step.get('file') or '(the file the task names)'}",
-        ]
+        lines = [f"## Step {step['id']} of {total}: {step['title']}"]
+        if step.get("action"):
+            lines.append(f"What to do: {step['action']}")
+        files = list(step.get("files") or [])
+        if files:
+            lines.append(f"Files to change ({len(files)}): {', '.join(files)}")
+        if step.get("artifact"):
+            lines.append(f"Artifact this step must produce: {step['artifact']}")
         if step.get("verify"):
             lines.append(f"Acceptance command (it must pass before you stop): {step['verify']}")
         lines.append("Do ONLY this step, then stop.")
@@ -1131,6 +1376,90 @@ class ResearchLoop:
         return self._judge_contract(
             self._result_file, archive=f"results/cycle_{self.cycle_count}.json"
         )
+
+    def _monitor_and_judge(self, execute_result: dict):
+        """同一轮可能拉起多个训练：逐个监控、逐个裁决，指标合并进 final_metrics。
+
+        每个训练的结果契约单独归档为 results/cycle_<n>_<pid>.json，避免互相覆盖。
+        """
+        experiments = [
+            item for item in (execute_result.get("experiments") or [])
+            if isinstance(item, dict) and item.get("pid")
+        ]
+        if not experiments and execute_result.get("pid"):
+            experiments = [{
+                "pid": execute_result.get("pid"),
+                "log_file": execute_result.get("log_file", ""),
+                "result_file": execute_result.get("result_file") or self._result_file,
+            }]
+        if not experiments:
+            return
+
+        if len(experiments) > 1:
+            logger.info(f"本轮共 {len(experiments)} 个训练，逐个监控并裁决")
+        logs, metrics, verdicts, statuses, terminal_states = [], {}, [], [], []
+        for item in experiments:
+            pid = item.get("pid")
+            result_file = item.get("result_file") or self._result_file
+            self._update_state({
+                "cycle": self.cycle_count,
+                "status": "running",
+                "pid": pid,
+                "log_file": item.get("log_file", ""),
+                "started_at": time.time(),
+                "updated_at": time.time(),
+            })
+            monitor = self._monitor_experiment(
+                {"pid": pid, "log_file": item.get("log_file", "")}
+            )
+            status = monitor.get("status", "completed")
+            statuses.append(status)
+            if monitor.get("terminal_state"):
+                terminal_states.append(str(monitor["terminal_state"]))
+            if monitor.get("log_tail"):
+                logs.append(f"### pid {pid} [{status}]\n{monitor['log_tail']}")
+            metrics.update(monitor.get("metrics") or {})
+
+            info = self._judge_contract(
+                result_file, archive=f"results/cycle_{self.cycle_count}_{pid}.json"
+            )
+            if not info:
+                verdicts.append({"pid": pid, "status": status})
+                continue
+            info["pid"] = pid
+            info["status"] = status
+            verdicts.append(info)
+            # 契约里的数值优先于日志正则抓到的数值；所有数值指标一并并入台账。
+            metrics.update(info.get("metrics") or {})
+            metric_key = self._ledger_cfg.get("metric_key", "")
+            if metric_key and info.get("metric") is not None:
+                metrics[metric_key] = info["metric"]
+            logger.info(
+                f"pid {pid} 裁决 {info.get('verdict')}：{info.get('reason')}"
+            )
+            self._update_state({
+                "last_verdict": info.get("verdict", ""),
+                "last_verdict_reason": info.get("reason", ""),
+                "last_gate_met": info.get("gate_met"),
+                "last_gate_reason": info.get("gate_reason", ""),
+                "verdict_source": info.get("source", "mechanical"),
+            })
+            self._track_invalid(info)
+
+        primary_status = statuses[0] if len(statuses) == 1 else "batch"
+        execute_result["training_logs"] = "\n\n".join(logs)
+        execute_result["final_metrics"] = metrics
+        execute_result["experiment_status"] = primary_status
+        execute_result["terminal_state"] = terminal_states[0] if terminal_states else ""
+        execute_result["verdict"] = verdicts[0] if verdicts else {}
+        execute_result["verdicts"] = verdicts
+        self._update_state({
+            "status": primary_status,
+            "updated_at": time.time(),
+            "terminal_state": execute_result["terminal_state"],
+            "last_training_logs": execute_result["training_logs"],
+            "last_metrics": metrics,
+        })
 
     def _judge_contract(self, result_file: str, archive: str) -> dict:
         """读取任意结果契约并裁决，归档后清空。
@@ -1428,6 +1757,11 @@ class ResearchLoop:
         previous_roadmap = str(self._load_state().get("last_roadmap") or "")
         if previous_roadmap:
             context["previous_roadmap"] = previous_roadmap
+        pending_docs = self._load_state().get("pending_structure_docs") or []
+        if pending_docs:
+            context["pending_structure_docs"] = "\n".join(
+                f"- {item}" for item in pending_docs
+            )
         contracts = self._recent_result_contracts()
         if contracts:
             context["recent_result_contracts"] = contracts
